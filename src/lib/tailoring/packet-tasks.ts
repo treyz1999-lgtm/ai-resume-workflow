@@ -1,3 +1,4 @@
+import {packetInstructions} from "./packet-instructions.generated";
 import {z} from "zod";
 import {checkPacketClaim, packetClaimSchema, type FrozenPacketEvidence} from "./packet-grounding";
 import {QUALITY_WEIGHTS, scoreResumeQuality} from "./quality-rubric";
@@ -183,7 +184,7 @@ const releaseInstructions = {
   review: packetTaskInstructions.review + " Check whether generic duties, inherited suite counts or implementation jargon displaced a concrete candidate-owned outcome or scoped validation. Compare materially stronger alternatives in all supplied work packets and shortlisted projects. Ground any omission in an eligible fact, explain its job relevance, and identify what can be shortened or replaced.",
 };
 
-function guidanceDigest(instructions: typeof releaseInstructions, schemas=packetTaskSchemas as Record<PacketTask,z.ZodType>) {
+function guidanceDigest(instructions: Record<PacketTask,string>, schemas=packetTaskSchemas as Record<PacketTask,z.ZodType>) {
   return evidenceDigest({
     instructions,criteria:packetQualityCriteria,weights:QUALITY_WEIGHTS,
     schemas:Object.fromEntries(Object.entries(schemas).map(([task,schema])=>[task,z.toJSONSchema(schema)])),
@@ -208,14 +209,25 @@ const fullCraftInstructions={
   review:craftReviewInstructions.review+editorialGuidance+allocationGuidance+" Complete pageAllocation independently of the grade. In currentAllocation, account for the one-bullet projects and measured space. In strongestAlternative, specify a concrete expansion or exchange and the relevant evidence, or explain why none is defensible. If a material improvement is available, return decision revise even if the resume otherwise scores well.",
 };
 const fullCraftSchemas={...packetTaskSchemas,review:allocationReviewSchema};
-export const PACKET_GUIDANCE_DIGEST=guidanceDigest(fullCraftInstructions,fullCraftSchemas);
-export const usesPacketAllocationReview=(digest:unknown)=>digest===PACKET_GUIDANCE_DIGEST;
+// Preserve the earlier allocation-review schema for frozen runs.
+const fullCraftDigest=guidanceDigest(fullCraftInstructions,fullCraftSchemas);
+const v67Draft=packetDraftSchema.extend({
+  projects: z.array(packetDraftSchema.shape.projects.element.extend({
+    bullets:z.array(packetClaimSchema).min(3).max(8),
+  })).min(3).max(5),
+});
+const currentSchemas={...fullCraftSchemas,compose:v67Draft,edit:v67Draft};
+export const PACKET_GUIDANCE_DIGEST=guidanceDigest(packetInstructions,currentSchemas);
+export const usesPacketAllocationReview=(digest:unknown)=>
+  digest===PACKET_GUIDANCE_DIGEST || digest===fullCraftDigest;
 export const packetSchemaFor=(task:PacketTask,digest:unknown)=>
-  (usesPacketAllocationReview(digest)?fullCraftSchemas:packetTaskSchemas)[task];
+  (digest===PACKET_GUIDANCE_DIGEST ? currentSchemas :
+    digest===fullCraftDigest ? fullCraftSchemas : packetTaskSchemas)[task];
 
 export function packetGuidanceFor(policy: unknown, digest: unknown) {
   if(policy!==PACKET_TAILORING_POLICY)return undefined;
-  if(digest===PACKET_GUIDANCE_DIGEST)return fullCraftInstructions;
+  if(digest===PACKET_GUIDANCE_DIGEST)return packetInstructions;
+  if(digest===fullCraftDigest)return fullCraftInstructions;
   if(digest===craftReviewDigest)return craftReviewInstructions;
   if(digest===releaseGuidanceDigest)return releaseInstructions;
   if(digest===initialGuidanceDigest)return packetTaskInstructions;
