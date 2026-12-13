@@ -51,7 +51,22 @@ it("preserves the prior packet guide and enforces complete blocks only for fresh
     }))}))});
   for(const task of ["compose","edit"] as const){
     expect(packetSchemaFor(task,previous).safeParse(draft(1)).success).toBe(true);
-    expect(packetSchemaFor(task,PACKET_GUIDANCE_DIGEST).safeParse(draft(2)).success).toBe(false);
+    const kira="4a048b7fac5018d59c18964992b00acca2deab17dfab19a8566a4deae614c30e";
+    expect(packetGuidanceFor(PACKET_TAILORING_POLICY,kira)).toBeDefined();
+    expect(packetSchemaFor(task,kira).safeParse(draft(2)).success).toBe(false);
+    expect(packetSchemaFor(task,PACKET_GUIDANCE_DIGEST).safeParse(draft(1)).success).toBe(false);
+    expect(packetSchemaFor(task,PACKET_GUIDANCE_DIGEST).safeParse(draft(2)).success).toBe(true);
     expect(packetSchemaFor(task,PACKET_GUIDANCE_DIGEST).safeParse(draft(3)).success).toBe(true);
+  }
+});
+
+it("retains the full legacy metrics guidance, editorial sections and research checks",()=>{
+  const legacy=read("legacy-v67");
+  for(const prompt of [current.plan,current.compose,current.review]){
+    for(let i=1;i<=12;i++)expect(prompt).toContain("## "+i+". ");
+    expect(prompt).toContain(legacy.slice(legacy.indexOf("## 5."),legacy.indexOf("## 6.")).trim());
+    expect(prompt).toContain(legacy.slice(legacy.indexOf("| Source | Applied"),legacy.indexOf("The actual Phase 2")).trim());
+    expect(prompt).toContain("AI used during development");
+    expect(prompt).toContain("Three substantive bullets per project is the baseline");
   }
 });

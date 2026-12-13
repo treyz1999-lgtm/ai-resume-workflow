@@ -1,3 +1,4 @@
+import {packetInstructions as priorInstructions} from "./packet-instructions-v1";
 import {packetInstructions} from "./packet-instructions.generated";
 import {z} from "zod";
 import {checkPacketClaim, packetClaimSchema, type FrozenPacketEvidence} from "./packet-grounding";
@@ -216,17 +217,23 @@ const v67Draft=packetDraftSchema.extend({
     bullets:z.array(packetClaimSchema).min(3).max(8),
   })).min(3).max(5),
 });
-const currentSchemas={...fullCraftSchemas,compose:v67Draft,edit:v67Draft};
+const priorSchemas={...fullCraftSchemas,compose:v67Draft,edit:v67Draft};
+const priorDigest=guidanceDigest(priorInstructions,priorSchemas);
+const flexibleDraft=v67Draft.extend({projects:z.array(v67Draft.shape.projects.element.extend({
+  bullets:z.array(packetClaimSchema).min(2).max(8),
+})).min(3).max(5)});
+const currentSchemas={...fullCraftSchemas,compose:flexibleDraft,edit:flexibleDraft};
 export const PACKET_GUIDANCE_DIGEST=guidanceDigest(packetInstructions,currentSchemas);
 export const usesPacketAllocationReview=(digest:unknown)=>
-  digest===PACKET_GUIDANCE_DIGEST || digest===fullCraftDigest;
+  digest===PACKET_GUIDANCE_DIGEST || digest===priorDigest || digest===fullCraftDigest;
 export const packetSchemaFor=(task:PacketTask,digest:unknown)=>
   (digest===PACKET_GUIDANCE_DIGEST ? currentSchemas :
-    digest===fullCraftDigest ? fullCraftSchemas : packetTaskSchemas)[task];
+    digest===priorDigest ? priorSchemas : digest===fullCraftDigest ? fullCraftSchemas : packetTaskSchemas)[task];
 
 export function packetGuidanceFor(policy: unknown, digest: unknown) {
   if(policy!==PACKET_TAILORING_POLICY)return undefined;
   if(digest===PACKET_GUIDANCE_DIGEST)return packetInstructions;
+  if(digest===priorDigest)return priorInstructions;
   if(digest===fullCraftDigest)return fullCraftInstructions;
   if(digest===craftReviewDigest)return craftReviewInstructions;
   if(digest===releaseGuidanceDigest)return releaseInstructions;

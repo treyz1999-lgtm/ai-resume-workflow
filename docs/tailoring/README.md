@@ -17,8 +17,8 @@ Packet mode is the existing DOSSIER_PACKET_TAILORING=1 switch. A missing bundle 
 | Sections 1–5 | Writing §§1–5 cover two audiences, accomplishment selection, flexible XYZ, skill placement and scoped evidence. |
 | Sections 6–7 and the allocation correction | Writing §§6–7 compare credible whole pages including shorter Experience, preserve professional ownership and distinguish unrelated results. |
 | Sections 8–9 | Agent instructions assign inputs and outputs per stage. Same-entry fact IDs replace original quotations for tailoring. The Bookkeeper alone handles cited passage lookup. |
-| Sections 10–12 | Writing §§8–9 and independent review apply the research and annotation lessons without importing candidate facts, historical scores or source retrieval tasks. |
-| V6.7 and minor refinements | Compare five candidates and display three to five complete projects. Preserve at least three substantive points per project, demonstrated fundamentals, varied truthful ownership, estimate scope and frozen coursework. |
+| Sections 10–12 | Writing §§8–12 and independent review apply the research and annotation lessons without importing candidate facts, historical scores or source retrieval tasks. |
+| V6.7 and minor refinements | Compare five candidates and display three to five complete projects. Preserve three substantive bullets as a baseline, allowing two when justified, demonstrated fundamentals, varied truthful ownership, estimate scope and frozen coursework. |
 
 Only planning sees all eligible packets. Composition and review see the shortlisted projects and roles. The editor returns approved content exactly. The app renders it. The reviewer assesses the actual render and sends material findings through the existing correction cycle. No additional model stage is required.
 
