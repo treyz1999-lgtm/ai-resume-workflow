@@ -39,8 +39,10 @@ RUN yarn install --immutable
 
 FROM deps AS build
 ENV NEXT_TELEMETRY_DISABLED=1
+ARG SOURCE_REVISION=local
+RUN printf '%s\n' "$SOURCE_REVISION" > /tmp/source-revision
 COPY . .
-RUN yarn prisma generate && yarn build
+RUN test -s src/lib/tailoring/tasks.ts && test -s src/lib/tailoring/grounding.ts && yarn prisma generate && yarn build
 # Prisma's CLI for `migrate deploy`, at the version in yarn.lock, with the
 # same resolutions as package.json; not the rest of the dev dependencies.
 RUN mkdir /tools && node -e ' \
@@ -110,10 +112,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV CODEX_HOME=/auth/codex \
     EXECUTION_ROOT=/work \
     WORKER_PORT=4310
+ARG SOURCE_REVISION=local
+RUN printf '%s\n' "$SOURCE_REVISION" > /tmp/source-revision
 COPY --chown=node:node . .
+RUN test -s worker/server.ts && test -s worker/codex.ts && test -s worker/rpc.ts && test -s src/lib/tailoring/tasks.ts && test -s src/lib/tailoring/grounding.ts && test -s docker/worker-start.sh
 COPY --chown=node:node --chmod=755 docker/worker-start.sh /usr/local/bin/worker-start
-RUN sed -i 's/\r$//' /usr/local/bin/worker-start
+RUN sed -i 's/\r$//' /usr/local/bin/worker-start && test -s /usr/local/bin/worker-start && sh -n /usr/local/bin/worker-start
 USER node
 RUN yarn prisma generate
 # No EXPOSE/host port: the application is the only supported HTTP entry point.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + process.env.WORKER_PORT + '/health', {headers: {'x-worker-token': process.env.DOSSIER_SECRET}}).then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
 CMD ["/usr/local/bin/worker-start"]

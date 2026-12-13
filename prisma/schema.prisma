@@ -164,6 +164,53 @@ model ExecutionRun {
   @@index([status, createdAt])
 }
 
+/// Durable source-change signal. Disabled until the reviewed initial migration.
+model EvidencePreparationControl {
+  id String @id @default("preparation")
+  enabled Boolean @default(false)
+  generation Int @default(0)
+  processedGeneration Int @default(0)
+  changedAt DateTime @default(now())
+  model String @default("")
+}
+
+model EvidencePreparationJob {
+  id String @id @default(cuid())
+  entrySourceId String @unique
+  sourceSetId String
+  status String @default("QUEUED")
+  owner String?
+  leaseUntil DateTime?
+  cancelRequested Boolean @default(false)
+  draft Json?
+  feedback String?
+  packetRevisionId String?
+  model String
+  policy String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  calls EvidencePreparationCall[]
+  @@index([status, createdAt])
+}
+
+/// Persisted before inference; interrupted calls retain unknown consumption.
+model EvidencePreparationCall {
+  id String @id
+  jobId String
+  job EvidencePreparationJob @relation(fields:[jobId], references:[id], onDelete:Cascade)
+  ordinal Int
+  stage String
+  status String @default("RUNNING")
+  inputDigest String
+  contentDigest String?
+  result Json?
+  tokens Json?
+  error String?
+  startedAt DateTime @default(now())
+  finishedAt DateTime?
+  @@unique([jobId,ordinal])
+}
+
 // ─── Profile (E2-1) ──────────────────────────────────────────────────────────
 
 /// Additional validated context for an existing profile project or work role.
@@ -185,6 +232,127 @@ model KnowledgeSnapshot {
   version Int @unique @default(autoincrement())
   schemaVersion Int @default(1)
   digest String
+  payload Json
+  createdAt DateTime @default(now())
+  projectMatrices ProjectMatrixSnapshot[]
+  evidenceEntries EvidenceEntrySource[]
+  evidenceSourceSets EvidenceSourceSet[]
+}
+
+/// Optional engineering narrative kept separate from the V5 knowledge payload.
+model ProjectEngineeringContext {
+  projectId String @id
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  problemsAndConstraints String @default("")
+  decisionsAndReasoning String @default("")
+  updatedAt DateTime @updatedAt
+}
+
+/// Immutable all-project supplemental context, for future V6 frozen inputs.
+model ProjectEngineeringSnapshot {
+  id String @id @default(cuid())
+  version Int @unique @default(autoincrement())
+  digest String
+  payload Json
+  createdAt DateTime @default(now())
+  projectMatrices ProjectMatrixSnapshot[]
+  evidenceEntries EvidenceEntrySource[]
+  evidenceSourceSets EvidenceSourceSet[]
+}
+
+/// Immutable per-entry originals; unchanged entries may be reused by later source sets.
+model EvidenceEntrySource {
+  id String @id @default(cuid())
+  entryId String
+  kind String
+  adapterVersion String @default("evidence-sources@1")
+  digest String
+  sourceDigest String
+  descriptor Json
+  originals Json
+  kbSnapshotId String
+  kbSnapshot KnowledgeSnapshot @relation(fields: [kbSnapshotId], references: [id], onDelete: Restrict)
+  engineeringSnapshotId String
+  engineeringSnapshot ProjectEngineeringSnapshot @relation(fields: [engineeringSnapshotId], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+  packets EvidencePacketRevision[]
+  @@unique([kind, entryId, digest])
+}
+
+/// Immutable complete requested source/profile mapping, before packet preparation.
+model EvidenceSourceSet {
+  id String @id @default(cuid())
+  version Int @unique @default(autoincrement())
+  digest String @unique
+  adapterVersion String @default("evidence-sources@1")
+  kbSnapshotId String
+  kbSnapshot KnowledgeSnapshot @relation(fields: [kbSnapshotId], references: [id], onDelete: Restrict)
+  engineeringSnapshotId String
+  engineeringSnapshot ProjectEngineeringSnapshot @relation(fields: [engineeringSnapshotId], references: [id], onDelete: Restrict)
+  entries Json
+  createdAt DateTime @default(now())
+  bundles EvidenceBundle[]
+  requestedBy EvidencePublication[]
+}
+
+model EvidencePacketRevision {
+  id String @id @default(cuid())
+  packetId String
+  revision Int
+  entrySourceId String
+  entrySource EvidenceEntrySource @relation(fields: [entrySourceId], references: [id], onDelete: Restrict)
+  policy String
+  digest String @unique
+  payload Json
+  createdAt DateTime @default(now())
+  bundleItems EvidenceBundleItem[]
+  @@unique([packetId, revision])
+}
+
+model EvidenceBundle {
+  id String @id @default(cuid())
+  sourceSetId String
+  sourceSet EvidenceSourceSet @relation(fields: [sourceSetId], references: [id], onDelete: Restrict)
+  digest String @unique
+  manifest Json
+  createdAt DateTime @default(now())
+  items EvidenceBundleItem[]
+  publishedBy EvidencePublication[]
+}
+
+model EvidenceBundleItem {
+  bundleId String
+  bundle EvidenceBundle @relation(fields: [bundleId], references: [id], onDelete: Cascade)
+  entryId String
+  packetRevisionId String
+  packetRevision EvidencePacketRevision @relation(fields: [packetRevisionId], references: [id], onDelete: Restrict)
+  @@id([bundleId, entryId])
+  @@unique([bundleId, packetRevisionId])
+}
+
+/// The only mutable pointer: request updates and ready publication are separate.
+model EvidencePublication {
+  id String @id @default("packets")
+  desiredSourceSetId String
+  desiredSourceSet EvidenceSourceSet @relation(fields: [desiredSourceSetId], references: [id], onDelete: Restrict)
+  bundleId String?
+  bundle EvidenceBundle? @relation(fields: [bundleId], references: [id], onDelete: Restrict)
+  updatedAt DateTime @updatedAt
+}
+
+/// Source-linked draft matrices are immutable derived views, never V5 KB facts.
+model ProjectMatrixSnapshot {
+  id String @id @default(cuid())
+  version Int @unique @default(autoincrement())
+  kbSnapshotId String
+  kbSnapshot KnowledgeSnapshot @relation(fields: [kbSnapshotId], references: [id], onDelete: Cascade)
+  engineeringSnapshotId String
+  engineeringSnapshot ProjectEngineeringSnapshot @relation(fields: [engineeringSnapshotId], references: [id], onDelete: Cascade)
+  inputDigest String
+  policyVersion String
+  provider String
+  model String
+  input Json
   payload Json
   createdAt DateTime @default(now())
 }
@@ -285,6 +453,7 @@ model Project {
   bullets    String         @default("")
   sort       Int            @default(0)
   skills     ProjectSkill[]
+  engineeringContext ProjectEngineeringContext?
   createdAt  DateTime       @default(now())
   updatedAt  DateTime       @updatedAt
 }

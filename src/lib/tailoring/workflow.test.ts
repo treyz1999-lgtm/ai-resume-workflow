@@ -17,6 +17,12 @@ const doc=(text:string):RenderedDocument=>({kind:"resume",format:"latex",source:
 const pdf=[doc(["Morgan Example",...projects.slice(0,2).flatMap(p=>[p.name,p.bullets])].join("\n"))];
 beforeEach(()=>complete.mockReset());
 describe("V5 tailoring",()=>{
+  it("requires three or four SWE projects while retaining two-project Data composition",()=>{
+    const make = (count:number) => ({...draft,track:"swe",projects:projects.slice(0,count).map(p=>({id:p.id,stack:[],bullets:p.bullets.split("\n").map(text=>({text,quote:text}))}))});
+    for(const count of [1,2,5]) expect(()=>buildContent(input,plan,make(count))).toThrow("three or four");
+    for(const count of [3,4]) expect(buildContent(input,plan,make(count)).resume.projects).toHaveLength(count);
+    expect(buildContent(input,plan,draft).resume.projects).toHaveLength(2);
+  });
   it("accepts omitted PDF word spacing without crediting missing words or substrings", () => {
     const content = buildContent(input,plan,draft);
     content.resume.contact.name = "Reporting Analyst";

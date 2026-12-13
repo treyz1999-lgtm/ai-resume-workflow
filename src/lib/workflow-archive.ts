@@ -6,9 +6,11 @@ import { z } from "zod";
 import { Prisma, type PrismaClient } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { scanLock } from "@/lib/discovery/store";
+import {validateEvidenceStorage} from "./evidence-packets/storage";
+import { lockPreparationQueue } from "./evidence-packets/preparation-lock";
 
 // Dependency order. Runtime jobs and authentication tables belong to the install.
-export const ARCHIVE_TABLES = [
+export const ARCHIVE_V1_TABLES = [
   "Theme", "ProfileField", "Skill", "Language", "Experience", "Project", "Education",
   "Publication", "Reference", "Application", "ExperienceSkill", "ProjectSkill", "Fact",
   "KnowledgeDetail", "KnowledgeSnapshot", "ResumeAsset", "DiscoveryControl", "DiscoveryPosting",
@@ -16,18 +18,24 @@ export const ARCHIVE_TABLES = [
   "BackupPreparation", "StatusEvent", "Document", "DocumentVersion", "ChatMessage", "Note", "Posting", "AgentCandidate",
   "PostingScore", "PostingSearch", "Startup", "StartupBlock", "EmailMessage", "EmailStatusFinding", "Setting",
 ] as const;
+// Project exists before its context on import; reverse deletion removes the
+// dependent context first. Supplemental history remains outside V5 KB payloads.
+export const ARCHIVE_V2_TABLES = [...ARCHIVE_V1_TABLES, "ProjectEngineeringContext", "ProjectEngineeringSnapshot"] as const;
+// Matrix rows reference both snapshot parents, which precede them on restore.
+export const ARCHIVE_V3_TABLES = [...ARCHIVE_V2_TABLES, "ProjectMatrixSnapshot"] as const;
+export const ARCHIVE_TABLES = [...ARCHIVE_V3_TABLES,"EvidenceEntrySource","EvidenceSourceSet","EvidencePacketRevision","EvidenceBundle","EvidenceBundleItem","EvidencePublication"] as const;
 const tableRows = z.array(z.record(z.string(), z.unknown()));
-const payloadSchema = z.record(z.string(), tableRows).superRefine((payload, ctx) => {
-  if (Object.keys(payload).length !== ARCHIVE_TABLES.length ||
-    ARCHIVE_TABLES.some(table => !Object.hasOwn(payload, table))) {
+const archiveSchema = z.object({
+  format: z.literal("ai-resume-workflow"), version: z.union([z.literal(1), z.literal(2), z.literal(3),z.literal(4)]),
+  createdAt: z.iso.datetime(), payload: z.record(z.string(), tableRows), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  templateSource: z.string().min(1),
+}).strict().superRefine((archive, ctx) => {
+  const tables = archive.version === 1 ? ARCHIVE_V1_TABLES : archive.version === 2 ? ARCHIVE_V2_TABLES : archive.version === 3 ? ARCHIVE_V3_TABLES : ARCHIVE_TABLES;
+  if (Object.keys(archive.payload).length !== tables.length ||
+    tables.some(table => !Object.hasOwn(archive.payload, table))) {
     ctx.addIssue({ code: "custom", message: "The archive has missing or unknown tables." });
   }
 });
-const archiveSchema = z.object({
-  format: z.literal("ai-resume-workflow"), version: z.literal(1),
-  createdAt: z.iso.datetime(), payload: payloadSchema, sha256: z.string().regex(/^[a-f0-9]{64}$/),
-  templateSource: z.string().min(1),
-}).strict();
 export type WorkflowArchive = z.infer<typeof archiveSchema>;
 const checksum = (payload: unknown) => createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 function safeSetting(row: Record<string, unknown>) {
@@ -57,7 +65,7 @@ export async function exportWorkflowArchive(db: PrismaClient = prisma): Promise<
       payload[table] = rows.map(entry => entry.row);
     }
     payload.Setting = payload.Setting.filter(safeSetting);
-    return { format: "ai-resume-workflow", version: 1, createdAt: new Date().toISOString(), payload, templateSource, sha256: checksum({ payload, templateSource }) };
+    return { format: "ai-resume-workflow", version: 4, createdAt: new Date().toISOString(), payload, templateSource, sha256: checksum({ payload, templateSource }) };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 120_000 });
 }
 
@@ -73,28 +81,39 @@ export function archiveSummary(archive: WorkflowArchive) {
 
 export async function restoreWorkflowArchive(value: unknown, db: PrismaClient = prisma) {
   const archive = validateWorkflowArchive(value);
+  // Verify the ORIGINAL v1/v2 inventory and checksum before adding empty tables.
+  // Validation itself returns the unchanged object for preview -> restore calls.
+  const payload: WorkflowArchive["payload"] = {
+    ProjectEngineeringContext: [], ProjectEngineeringSnapshot: [], ProjectMatrixSnapshot: [],
+    EvidenceEntrySource:[],EvidenceSourceSet:[],EvidencePacketRevision:[],EvidenceBundle:[],EvidenceBundleItem:[],EvidencePublication:[],...archive.payload,
+  };
   if (archive.templateSource.replace(/\r\n/g, "\n") !== (await installedTemplate()).replace(/\r\n/g, "\n")) {
     throw new Error("This archive uses different template masters. Restore with its compatible application version.");
   }
   return db.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(7710001)`;
     await scanLock(tx);
+    await lockPreparationQueue(tx);
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(2801029)`;
-    const [jobs, runs, scans, executions] = await Promise.all([
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(2802026)`;
+    const [jobs, runs, scans, executions, preparation] = await Promise.all([
       tx.job.count({ where: { status: { in: ["QUEUED", "RUNNING"] } } }),
       tx.tailoringSelection.count({ where: { status: "RUNNING" } }),
       tx.discoveryScan.count({ where: { status: "RUNNING" } }),
       tx.executionRun.count({ where: { status: "RUNNING" } }),
+      tx.evidencePreparationJob.count({ where: { status: "RUNNING", leaseUntil: { gt: new Date() } } }),
     ]);
-    if (jobs + runs + scans + executions) throw new Error("Pause or cancel active work before restoring.");
+    if (jobs + runs + scans + executions + preparation) throw new Error("Pause or cancel active work before restoring.");
     // Reject unknown columns before modifying data. PostgreSQL validates field types and references atomically.
     for (const table of ARCHIVE_TABLES) {
       const columns = await tx.$queryRaw<{ column_name: string }[]>`SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=${table}`;
       const allowed = new Set(columns.map(column => column.column_name));
-      if (archive.payload[table].some(row => Object.keys(row).some(key => !allowed.has(key)))) throw new Error("Archive contains an unknown field in " + table);
+      if (payload[table].some(row => Object.keys(row).some(key => !allowed.has(key)))) throw new Error("Archive contains an unknown field in " + table);
     }
     await tx.job.deleteMany();
     await tx.executionRun.deleteMany();
+    await tx.evidencePreparationJob.deleteMany();
+    await tx.evidencePreparationControl.deleteMany();
     await tx.discoveryScan.deleteMany();
     await tx.claudePaste.deleteMany();
     await tx.googleAccount.deleteMany();
@@ -106,8 +125,8 @@ export async function restoreWorkflowArchive(value: unknown, db: PrismaClient = 
     // Clear the ledger after those triggers, before restoring its snapshot.
     await tx.backupPreparation.deleteMany();
     for (const table of ARCHIVE_TABLES) {
-      if (!archive.payload[table].length) continue;
-      let rows = archive.payload[table];
+      if (!payload[table].length) continue;
+      let rows = payload[table];
       if (table === "Theme") {
         const existing = await tx.$queryRaw<{ row: Record<string, unknown> }[]>`SELECT row_to_json(t) AS row FROM "Theme" t WHERE "builtIn" = true`;
         const compare = (row: Record<string, unknown>) => JSON.stringify(Object.keys(row).sort().filter(key => !["createdAt", "updatedAt"].includes(key)).map(key => [key, row[key]]));
@@ -122,6 +141,7 @@ export async function restoreWorkflowArchive(value: unknown, db: PrismaClient = 
         JSON.stringify(rows),
       );
     }
+    await validateEvidenceStorage(tx);
     await tx.tailoringSelection.updateMany({ where: { status: "RUNNING" }, data: { status: "QUEUED", owner: null, leaseUntil: null } });
     await tx.tailoringControl.upsert({ where: { id: "queue" }, create: { paused: true }, update: { paused: true } });
     await tx.discoveryControl.updateMany({ data: { sessionUntil: null, nextTickAt: null } });
@@ -134,7 +154,7 @@ export async function restoreWorkflowArchive(value: unknown, db: PrismaClient = 
     const count = await tx.backupPreparation.count();
     await tx.setting.upsert({ where: { key: "backup.completedCount" }, create: { key: "backup.completedCount", value: String(count) }, update: { value: String(count) } });
     // RESTART rolls back with the restore transaction; setval does not.
-    for (const [table, column] of [["TailoringSelection", "position"], ["BackupPreparation", "id"], ["KnowledgeSnapshot", "version"]] as const) {
+    for (const [table, column] of [["TailoringSelection", "position"], ["BackupPreparation", "id"], ["KnowledgeSnapshot", "version"], ["ProjectEngineeringSnapshot", "version"], ["ProjectMatrixSnapshot", "version"],["EvidenceSourceSet","version"]] as const) {
       const [row] = await tx.$queryRawUnsafe<{ next: number }[]>(`SELECT COALESCE(MAX("${column}"), 0) + 1 AS next FROM "${table}"`);
       await tx.$executeRawUnsafe(`ALTER SEQUENCE "${table}_${column}_seq" RESTART WITH ${row.next}`);
     }

@@ -21,6 +21,9 @@ import { checkForUpdate } from "@/lib/update-check";
 import { countTailoredDocuments, deleteAllDownloads, zipPdfsJob } from "@/lib/jobs/zip-pdfs";
 import { disconnectGoogle } from "@/lib/google/account";
 import { prisma } from "@/lib/prisma";
+import { scanLock } from "@/lib/discovery/store";
+import { lockPreparationQueue } from "@/lib/evidence-packets/preparation-lock";
+import {clearEvidenceStorage} from "@/lib/evidence-packets/storage";
 import { applySecretChange, JOB_SOURCE_KEY } from "@/lib/secrets";
 
 import { seedBuiltIns } from "../../../../prisma/seed/built-ins";
@@ -230,6 +233,12 @@ export const deleteEverything = action(z.object({ confirm: z.literal("DELETE") }
   await disconnectGoogle().catch(() => {});
 
   await prisma.$transaction(async (tx) => {
+    // Match queue/import/restore ordering before taking the shared KB lock.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(7710001)`;
+    await scanLock(tx);
+    await lockPreparationQueue(tx);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(2801029)`;
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(2802026)`;
     await tx.job.deleteMany();
     await tx.executionRun.deleteMany();
     await tx.emailStatusFinding.deleteMany();
@@ -240,8 +249,12 @@ export const deleteEverything = action(z.object({ confirm: z.literal("DELETE") }
     await tx.discoveryPosting.deleteMany();
     await tx.discoveryScan.deleteMany();
     await tx.discoveryControl.deleteMany();
+    await clearEvidenceStorage(tx);
+    await tx.projectMatrixSnapshot.deleteMany();
     await tx.knowledgeSnapshot.deleteMany();
     await tx.knowledgeDetail.deleteMany();
+    await tx.projectEngineeringContext.deleteMany();
+    await tx.projectEngineeringSnapshot.deleteMany();
     await tx.resumeAsset.deleteMany();
     // Find jobs' postings and past searches (E14-9, E14-10).
     await tx.posting.deleteMany();

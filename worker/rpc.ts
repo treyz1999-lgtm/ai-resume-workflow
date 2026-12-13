@@ -1,23 +1,25 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-export type FailureCode = "auth" | "quota" | "cancelled" | "transport" | "invalid-result";
+export type FailureCode = "auth" | "quota" | "context" | "cancelled" | "transport" | "invalid-result";
 const messages: Record<FailureCode, string> = {
   auth: "Sign in to ChatGPT again before continuing this run.",
   quota: "Your Codex usage limit was reached. This run is saved for later continuation.",
+  context: "The request exceeds the model context capacity. No evidence was truncated.",
   cancelled: "Execution cancelled.",
   transport: "The execution service disconnected or timed out. This run can be retried.",
   "invalid-result": "The model did not return the required structured result.",
 };
 export class ExecutionError extends Error {
-  constructor(readonly code: FailureCode) { super(messages[code]); this.name = "ExecutionError"; }
+  constructor(readonly code: FailureCode, readonly tokenConsumption?: import("../src/lib/tailoring/metrics").TokenConsumption | null) { super(messages[code]); this.name = "ExecutionError"; }
 }
 /** Inspect provider details only to classify; never preserve or expose their contents. */
 export function executionError(error: unknown): ExecutionError {
   if (error instanceof ExecutionError) return error;
   const text = error instanceof Error ? error.message : JSON.stringify(error) ?? "";
-  if (/rate.?limit|quota|usage.?limit|429|limit.?reached/i.test(text)) return new ExecutionError("quota");
   if (/unauthori|authentication|expired.?token|invalid.?token|not.?logged|401|403|sign.?in/i.test(text)) return new ExecutionError("auth");
+  if (/context[_ -]?(?:length|window)|maximum context length|input.{0,30}too long|prompt.{0,30}too long|request.{0,30}too large/i.test(text)) return new ExecutionError("context");
+  if (/rate.?limit|quota|usage.?limit|429|limit.?reached/i.test(text)) return new ExecutionError("quota");
   if (/abort|cancel|interrupt/i.test(text)) return new ExecutionError("cancelled");
   return new ExecutionError("transport");
 }
@@ -67,10 +69,13 @@ export class StdioRpc implements RpcClient {
   }
   private read(chunk: string) {
     this.buffer += chunk;
-    if (Buffer.byteLength(this.buffer) > 2_000_000) return this.close();
+    // App-server can echo the complete frozen input in a turn notification.
+    // Bound each JSONL frame, not the sum of several coalesced frames.
+    const maxFrameBytes = 8_000_000;
     let newline: number;
     while ((newline = this.buffer.indexOf("\n")) >= 0) {
       const line = this.buffer.slice(0, newline); this.buffer = this.buffer.slice(newline + 1);
+      if (Buffer.byteLength(line) > maxFrameBytes) return this.close();
       if (!line.trim()) continue;
       let message: Record<string, unknown>;
       try { message = JSON.parse(line); } catch { return this.close(); }
@@ -92,6 +97,7 @@ export class StdioRpc implements RpcClient {
         else pending.resolve(message.result);
       }
     }
+    if (Buffer.byteLength(this.buffer) > maxFrameBytes) this.close();
   }
   close() {
     if (this.closed) return;

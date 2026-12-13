@@ -44,7 +44,7 @@ export async function renderTailoring(content: TailoredContent, theme: Record<st
   const snapshot = theme ? printSnapshotSchema.parse({ version: 1, track, resume, theme }) : null;
   const request = snapshot
     ? { kind: "theme", snapshot, pdf: Buffer.from(await printFrozenResume(snapshot)).toString("base64") }
-    : { kind: "resume", track, resume };
+    : { kind: "resume", track, resume, ...(content.packetPresentation ? {packetPresentation:true} : {}) };
   const documents = [await checkedRender(request, signal)];
   if (letter) documents.push(await checkedRender({ kind: "letter", letter }, signal));
   return documents;

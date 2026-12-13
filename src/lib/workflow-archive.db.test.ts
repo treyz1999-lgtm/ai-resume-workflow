@@ -1,9 +1,13 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { Client } from "pg";
+import { PrismaPg } from "@prisma/adapter-pg";
+import { PrismaClient } from "@/generated/prisma/client";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
-import { createTestClient, resetDatabase } from "@/test/db";
+import { createTestClient, resetDatabase, testDatabaseUrl } from "@/test/db";
 import { seedBuiltIns } from "../../prisma/seed/built-ins";
 import { seedDemo } from "../../prisma/seed/demo";
-import { exportWorkflowArchive, restoreWorkflowArchive, validateWorkflowArchive, type WorkflowArchive } from "./workflow-archive";
+import { ARCHIVE_V1_TABLES, ARCHIVE_V2_TABLES, exportWorkflowArchive, restoreWorkflowArchive, validateWorkflowArchive, type WorkflowArchive } from "./workflow-archive";
 
 vi.mock("@/lib/env", () => ({ env: { DOSSIER_SECRET: "s".repeat(32) } }));
 const db = createTestClient();
@@ -80,9 +84,19 @@ it("rejects checksum damage and rolls back the entire restore when a rechecksumm
 
 it("rolls back sequence restarts if the restore transaction fails before commit", async () => {
   await prepared();
+  await matrixFixture();
   const archive = await exportWorkflowArchive(db);
   await db.$executeRaw`ALTER SEQUENCE "KnowledgeSnapshot_version_seq" RESTART WITH 100`;
   await db.knowledgeSnapshot.create({ data: { digest: "newer", payload: {} } });
+  await db.$executeRaw`ALTER SEQUENCE "ProjectEngineeringSnapshot_version_seq" RESTART WITH 100`;
+  await db.projectEngineeringSnapshot.create({ data: { digest: "newer-engineering", payload: {} } });
+  await db.$executeRaw`ALTER SEQUENCE "ProjectMatrixSnapshot_version_seq" RESTART WITH 100`;
+  const matrix = await db.projectMatrixSnapshot.findFirstOrThrow();
+  await db.projectMatrixSnapshot.create({ data: {
+    kbSnapshotId: matrix.kbSnapshotId, engineeringSnapshotId: matrix.engineeringSnapshotId,
+    inputDigest: "newer-matrix", policyVersion: "fixture@1", provider: "fixture", model: "fixture",
+    input: {}, payload: {},
+  } });
   const failingDb = new Proxy(db, {
     get(target, key, receiver) {
       if (key === "$transaction") return (callback: (tx: unknown) => Promise<unknown>) => target.$transaction(async tx => {
@@ -94,6 +108,11 @@ it("rolls back sequence restarts if the restore transaction fails before commit"
   });
   await expect(restoreWorkflowArchive(archive, failingDb)).rejects.toThrow("Simulated failure");
   expect((await db.knowledgeSnapshot.create({ data: { digest: "after-rollback", payload: {} } })).version).toBe(101);
+  expect((await db.projectEngineeringSnapshot.create({ data: { digest: "after-rollback-engineering", payload: {} } })).version).toBe(101);
+  expect((await db.projectMatrixSnapshot.create({ data: {
+    kbSnapshotId: matrix.kbSnapshotId, engineeringSnapshotId: matrix.engineeringSnapshotId,
+    inputDigest: "after-rollback-matrix", policyVersion: "fixture@1", provider: "fixture", model: "fixture", input: {}, payload: {},
+  } })).version).toBe(101);
   expect(await db.knowledgeSnapshot.count({ where: { digest: "newer" } })).toBe(1);
   await restoreWorkflowArchive(archive, db);
   expect(await db.backupPreparation.count()).toBe(archive.payload.BackupPreparation.length);
@@ -118,3 +137,151 @@ it("excludes connection secrets and runtime prompts while retaining non-secret s
   expect(await db.googleAccount.count()).toBe(0);
   expect(await db.executionRun.count()).toBe(0);
 });
+
+async function engineeringFixture() {
+  const project = await db.project.create({ data: { name: "Fictional worker project", bullets: "Original V5 evidence." } });
+  const context = await db.projectEngineeringContext.create({ data: {
+    projectId: project.id, problemsAndConstraints: "A fictional expired worker must not write.",
+    decisionsAndReasoning: "Lease-checked writes fence the expired fictional owner.",
+  } });
+  const first = await db.projectEngineeringSnapshot.create({ data: {
+    version: 9, digest: "fictional-first", payload: { projects: [{ projectId: project.id, problemsAndConstraints: "Earlier fictional context" }] },
+  } });
+  const second = await db.projectEngineeringSnapshot.create({ data: {
+    version: 10, digest: "fictional-second", payload: { projects: [{ projectId: project.id, problemsAndConstraints: context.problemsAndConstraints }] },
+  } });
+  return { project, context, first, second };
+}
+
+async function matrixFixture() {
+  const fixture = await engineeringFixture();
+  const kb = await db.knowledgeSnapshot.create({ data: {
+    digest: "fictional-matrix-kb", payload: { projects: [{ id: fixture.project.id, name: "Fictional worker project" }] },
+  } });
+  const matrix = await db.projectMatrixSnapshot.create({ data: {
+    version: 41, kbSnapshotId: kb.id, engineeringSnapshotId: fixture.second.id,
+    inputDigest: "fictional-input-digest", policyVersion: "fixture@1", provider: "fixture", model: "fixture-model",
+    input: {
+      kbSnapshotId: kb.id, engineeringSnapshotId: fixture.second.id,
+      sources: [{ id: "fictional-source", projectId: fixture.project.id, text: fixture.context.problemsAndConstraints }],
+    },
+    payload: { projects: [{ id: fixture.project.id, accomplishments: [{ sourceId: "fictional-source", quote: fixture.context.problemsAndConstraints }] }] },
+  } });
+  return { ...fixture, kb, matrix };
+}
+
+it("round-trips supplemental context and immutable history without rewriting V5 evidence", async () => {
+  const fixture = await engineeringFixture();
+  const archive = await exportWorkflowArchive(db);
+  expect(archive.version).toBe(4);
+  expect(archive.payload.ProjectEngineeringContext).toHaveLength(1);
+  expect(archive.payload.ProjectEngineeringSnapshot).toHaveLength(2);
+  await resetDatabase(db);
+  await restoreWorkflowArchive(JSON.parse(JSON.stringify(archive)), db);
+  expect(await db.projectEngineeringContext.findUniqueOrThrow({ where: { projectId: fixture.project.id } })).toEqual(fixture.context);
+  expect(await db.projectEngineeringSnapshot.findMany({ orderBy: { version: "asc" } })).toEqual([fixture.first, fixture.second]);
+  expect((await db.project.findUniqueOrThrow({ where: { id: fixture.project.id } })).bullets).toBe("Original V5 evidence.");
+  expect((await db.projectEngineeringSnapshot.create({ data: { digest: "after-restore", payload: {} } })).version).toBe(11);
+});
+
+it("restores version-1 archives with empty supplemental state instead of retaining unrelated newer context", async () => {
+  await prepared();
+  const full = await exportWorkflowArchive(db);
+  const legacy: WorkflowArchive = checksum({ ...full, version: 1,
+    payload: Object.fromEntries(ARCHIVE_V1_TABLES.map(table => [table, full.payload[table]])) });
+  const fixture = await matrixFixture();
+  await restoreWorkflowArchive(validateWorkflowArchive(legacy), db);
+  expect(await db.projectEngineeringContext.count()).toBe(0);
+  expect(await db.projectEngineeringSnapshot.count()).toBe(0);
+  expect(await db.projectMatrixSnapshot.count()).toBe(0);
+  expect(await db.project.findUnique({ where: { id: fixture.project.id } })).toBeNull();
+  expect(await db.tailoringSubmission.count()).toBe(1);
+  expect((await db.projectEngineeringSnapshot.create({ data: { digest: "new-start", payload: {} } })).version).toBe(1);
+});
+
+it("restores original version-2 context/history and clears only newer matrix state", async () => {
+  const fixture = await matrixFixture();
+  const full = await exportWorkflowArchive(db);
+  const legacy: WorkflowArchive = checksum({ ...full, version: 2,
+    payload: Object.fromEntries(ARCHIVE_V2_TABLES.map(table => [table, full.payload[table]])) });
+  await db.projectEngineeringContext.update({ where: { projectId: fixture.project.id }, data: { decisionsAndReasoning: "Later fictional edit" } });
+  await restoreWorkflowArchive(validateWorkflowArchive(legacy), db);
+  expect(await db.projectEngineeringContext.findUniqueOrThrow({ where: { projectId: fixture.project.id } })).toEqual(fixture.context);
+  expect(await db.projectEngineeringSnapshot.findMany({ orderBy: { version: "asc" } })).toEqual([fixture.first, fixture.second]);
+  expect(await db.knowledgeSnapshot.findUniqueOrThrow({ where: { id: fixture.kb.id } })).toEqual(fixture.kb);
+  expect(await db.projectMatrixSnapshot.count()).toBe(0);
+  expect((await db.projectMatrixSnapshot.create({ data: {
+    kbSnapshotId: fixture.kb.id, engineeringSnapshotId: fixture.second.id, inputDigest: "fresh-matrix", policyVersion: "fixture@1",
+    provider: "fixture", model: "fixture", input: {}, payload: {},
+  } })).version).toBe(1);
+});
+
+it("round-trips v3 matrix inputs, source links and parent snapshots without editing V5 payloads", async () => {
+  const fixture = await matrixFixture();
+  const archive = await exportWorkflowArchive(db);
+  expect(archive.version).toBe(4);
+  expect(archive.payload.ProjectMatrixSnapshot).toHaveLength(1);
+  await resetDatabase(db);
+  await restoreWorkflowArchive(JSON.parse(JSON.stringify(archive)), db);
+  expect(await db.projectMatrixSnapshot.findUniqueOrThrow({ where: { id: fixture.matrix.id } })).toEqual(fixture.matrix);
+  expect(await db.knowledgeSnapshot.findUniqueOrThrow({ where: { id: fixture.kb.id } })).toEqual(fixture.kb);
+  expect(await db.projectEngineeringSnapshot.findUniqueOrThrow({ where: { id: fixture.second.id } })).toEqual(fixture.second);
+  expect((await db.projectMatrixSnapshot.create({ data: {
+    kbSnapshotId: fixture.kb.id, engineeringSnapshotId: fixture.second.id, inputDigest: "next-matrix", policyVersion: "fixture@1",
+    provider: "fixture", model: "fixture", input: {}, payload: {},
+  } })).version).toBe(42);
+});
+
+it.each(["kbSnapshotId", "engineeringSnapshotId"])("rolls back all data if a v3 matrix references a missing %s parent", async field => {
+  const fixture = await matrixFixture();
+  const archive = await exportWorkflowArchive(db);
+  archive.payload.ProjectMatrixSnapshot[0][field] = "missing-fictional-snapshot";
+  await expect(restoreWorkflowArchive(checksum(archive), db)).rejects.toThrow();
+  expect(await db.projectMatrixSnapshot.findUniqueOrThrow({ where: { id: fixture.matrix.id } })).toEqual(fixture.matrix);
+  expect(await db.knowledgeSnapshot.findUniqueOrThrow({ where: { id: fixture.kb.id } })).toEqual(fixture.kb);
+  expect(await db.projectEngineeringSnapshot.findUniqueOrThrow({ where: { id: fixture.second.id } })).toEqual(fixture.second);
+});
+
+it("rolls back supplemental data, history and V5 records together when a context references a missing project", async () => {
+  const fixture = await engineeringFixture();
+  const archive = await exportWorkflowArchive(db);
+  archive.payload.ProjectEngineeringContext[0].projectId = "missing-fictional-project";
+  await expect(restoreWorkflowArchive(checksum(archive), db)).rejects.toThrow();
+  expect(await db.projectEngineeringContext.findUniqueOrThrow({ where: { projectId: fixture.project.id } })).toEqual(fixture.context);
+  expect(await db.projectEngineeringSnapshot.findMany({ orderBy: { version: "asc" } })).toEqual([fixture.first, fixture.second]);
+  expect((await db.project.findUniqueOrThrow({ where: { id: fixture.project.id } })).bullets).toBe("Original V5 evidence.");
+});
+
+it("restores a fictional archive into a separate fresh migrated test database", async () => {
+  const fixture = await matrixFixture();
+  const archive = await exportWorkflowArchive(db);
+  const targetName = `stage_c_archive_${randomUUID().replaceAll("-", "")}_test`;
+  const targetUrl = new URL(testDatabaseUrl());
+  targetUrl.pathname = `/${targetName}`;
+  const admin = new Client({ connectionString: testDatabaseUrl() });
+  await admin.connect();
+  let target: PrismaClient | undefined;
+  let created = false;
+  try {
+    await admin.query(`CREATE DATABASE "${targetName}"`);
+    created = true;
+    execFileSync("yarn", ["prisma", "migrate", "deploy"], {
+      env: { ...process.env, DATABASE_URL: targetUrl.toString() }, stdio: "pipe",
+    });
+    target = new PrismaClient({ adapter: new PrismaPg({ connectionString: targetUrl.toString() }) });
+    expect(await target.project.count()).toBe(0);
+    await restoreWorkflowArchive(JSON.parse(JSON.stringify(archive)), target);
+    expect(await target.projectEngineeringContext.findUniqueOrThrow({ where: { projectId: fixture.project.id } })).toEqual(fixture.context);
+    expect(await target.projectEngineeringSnapshot.findMany({ orderBy: { version: "asc" } })).toEqual([fixture.first, fixture.second]);
+    expect(await target.projectMatrixSnapshot.findUniqueOrThrow({ where: { id: fixture.matrix.id } })).toEqual(fixture.matrix);
+    expect(await target.knowledgeSnapshot.findUniqueOrThrow({ where: { id: fixture.kb.id } })).toEqual(fixture.kb);
+    expect(await db.projectEngineeringContext.findUniqueOrThrow({ where: { projectId: fixture.project.id } })).toEqual(fixture.context);
+  } finally {
+    await target?.$disconnect();
+    // Only this generated, fictional test database is eligible for cleanup.
+    if (created && /^stage_c_archive_[a-f0-9]{32}_test$/.test(targetName)) {
+      await admin.query(`DROP DATABASE "${targetName}" WITH (FORCE)`);
+    }
+    await admin.end();
+  }
+}, 120_000);

@@ -12,6 +12,9 @@ import { seedBuiltIns } from "../../../../prisma/seed/built-ins";
 import { seedDemo } from "../../../../prisma/seed/demo";
 
 import { deleteEverything } from "./actions";
+import {requestPreparedSources} from "@/lib/evidence-packets/storage";
+import { scanLock } from "@/lib/discovery/store";
+import { captureKnowledgeSnapshot } from "@/lib/knowledge";
 
 const db = vi.hoisted(() => ({ client: undefined as ReturnType<typeof createTestClient> | undefined }));
 vi.mock("@/lib/prisma", async () => {
@@ -58,7 +61,54 @@ afterAll(async () => {
 });
 
 describe("deleteEverything (E10-8)", () => {
+  it("waits behind queue recovery before taking the KB lock instead of deadlocking on its run row", async () => {
+    const posting = await prisma().discoveryPosting.create({ data: {
+      identityKey: "stage-b-locked-run", occurrenceKey: "stage-b-locked-run", source: "TEXT",
+      externalId: "fixture", jd: "Fictional JD", postingEvidence: {},
+    } });
+    const run = await prisma().tailoringSelection.create({ data: {
+      postingId: posting.id, status: "RUNNING", owner: "expired-owner", leaseUntil: new Date(0),
+    } });
+    let releaseQueue!: () => void;
+    const resumeQueue = new Promise<void>(resolve => { releaseQueue = resolve; });
+    let locked!: () => void;
+    const rowHeld = new Promise<void>(resolve => { locked = resolve; });
+    const recovery = prisma().$transaction(async tx => {
+      await scanLock(tx);
+      await tx.tailoringSelection.update({ where: { id: run.id }, data: { status: "QUEUED", owner: null } });
+      locked();
+      await resumeQueue;
+      return captureKnowledgeSnapshot(tx);
+    }, { timeout: 10_000 });
+    await rowHeld;
+    const deleting = deleteEverything({ confirm: "DELETE" }).then(() => null, error => error as Error);
+    try {
+      await vi.waitFor(async () => {
+        const [row] = await prisma().$queryRaw<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM pg_locks
+          WHERE locktype='advisory' AND objid=3112026::oid AND NOT granted
+          AND database=(SELECT oid FROM pg_database WHERE datname=current_database())`;
+        expect(row.count).toBe(1);
+      }, { timeout: 3_000, interval: 25 });
+      releaseQueue();
+      await recovery;
+      expect((await deleting)?.message).toBe("NEXT_REDIRECT");
+      expect(await prisma().tailoringSelection.count()).toBe(0);
+    } finally {
+      releaseQueue();
+      await Promise.allSettled([recovery, deleting]);
+    }
+  }, 15_000);
+
   it("wipes all user data and the backups, keeps the built-in themes, and lands on the dashboard", async () => {
+    const project = await prisma().project.create({ data: { name: "Fictional supplement owner" } });
+    await prisma().projectEngineeringContext.create({ data: { projectId: project.id, problemsAndConstraints: "Fictional constraint" } });
+    const engineering = await prisma().projectEngineeringSnapshot.create({ data: { digest: "fictional-engineering", payload: { projects: [] } } });
+    const kb = await prisma().knowledgeSnapshot.create({ data: { digest: "fictional-kb", payload: { projects: [] } } });
+    await prisma().projectMatrixSnapshot.create({ data: {
+      kbSnapshotId: kb.id, engineeringSnapshotId: engineering.id, inputDigest: "fictional-input", policyVersion: "fixture@1",
+      provider: "fixture", model: "fixture", input: {}, payload: {},
+    } });
     await prisma().discoveryControl.create({ data: { config: {} } });
     await prisma().discoveryScan.create({ data: { status: "COMPLETED", input: { jd: "Fictional role" } } });
     const discovered = await prisma().discoveryPosting.create({ data: {
@@ -91,8 +141,16 @@ describe("deleteEverything (E10-8)", () => {
     // A posting pasted for Claude chat, and the connector, which goes off (#221).
     await prisma().claudePaste.create({ data: { text: "A posting", expiresAt: new Date(Date.now() + 60_000) } });
     await prisma().setting.create({ data: { key: "connectorEnabledAt", value: "2026-10-23T09:00:00.000Z" } });
+    await requestPreparedSources(prisma());
+    expect(await prisma().evidenceSourceSet.count()).toBeGreaterThan(0);
     await expect(deleteEverything({ confirm: "DELETE" })).rejects.toThrow("NEXT_REDIRECT");
     expect(redirected.to).toBe("/");
+    expect(await prisma().projectEngineeringContext.count()).toBe(0);
+    expect(await prisma().projectEngineeringSnapshot.count()).toBe(0);
+    expect(await prisma().projectMatrixSnapshot.count()).toBe(0);
+    expect(await prisma().evidenceSourceSet.count()).toBe(0);
+    expect(await prisma().evidenceEntrySource.count()).toBe(0);
+    expect(await prisma().evidencePublication.count()).toBe(0);
     expect(await prisma().emailStatusFinding.count()).toBe(0);
     expect(await prisma().tailoringSubmission.count()).toBe(0);
     expect(await Promise.all([prisma().discoveryControl.count(), prisma().discoveryScan.count(), prisma().discoveryPosting.count(), prisma().tailoringSelection.count()])).toEqual([0, 0, 0, 0]);

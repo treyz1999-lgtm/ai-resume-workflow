@@ -58,13 +58,20 @@ for (const variant of [
   { track: "swe", letter: false, themed: false },
   { track: "data", letter: true, themed: false },
   { track: "swe", letter: false, themed: true },
+  { track: "swe", letter: false, themed: false, mode: "faang" },
 ] as const) {
-  test(`verified ${variant.track} preparation with ${variant.themed ? "theme" : "LaTeX"} and letter ${variant.letter ? "on" : "off"}`, async ({ page, request }, info) => {
+  test(`verified ${variant.track} preparation with ${variant.themed ? "theme" : "LaTeX"} and letter ${variant.letter ? "on" : "off"}${"mode" in variant ? " FAANG" : ""}`, async ({ page, request }, info) => {
     test.setTimeout(150_000);
     const themeId = variant.themed ? (await sql<{ id: string }>('SELECT id FROM "Theme" WHERE "builtIn"=true AND layout=\'SINGLE\' ORDER BY id LIMIT 1'))[0].id : null;
     await sql(`INSERT INTO "Setting" (key,value,"updatedAt") VALUES ('workflow.tailoring',$1,now())
       ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`,
-      [JSON.stringify({ track: variant.track, themeId, coverLetter: variant.letter })]);
+      [JSON.stringify({ track: variant.track, themeId, coverLetter: variant.letter, ...("mode" in variant ? { mode: variant.mode } : {}) })]);
+    if ("mode" in variant) {
+      await sql(`INSERT INTO "ProjectEngineeringContext" ("projectId","problemsAndConstraints","decisionsAndReasoning","updatedAt") VALUES ($1,'Validate fixture totals.','Measured 20 fixture checks, with no production traffic.',now())`, [projectIds[0]]);
+      await page.goto("/knowledge");
+      await page.getByRole("button", { name: "Build draft matrix" }).click();
+      await expect(page.getByText(/Saved draft version 1/)).toBeVisible({timeout:30_000});
+    }
     await sql(`INSERT INTO "DiscoveryPosting" (id,"identityKey","occurrenceKey",source,"externalId",company,role,jd,complete,"postingEvidence",coverage)
       VALUES ('fictional-role','fixture','fixture:1','TEXT','fixture','Example Systems','Engineer',$1,true,$2,$3)`,
       [jd, JSON.stringify(proof), JSON.stringify(coverage)]);
@@ -85,6 +92,15 @@ for (const variant of [
     expect(run.plan.selected.every(id => projectIds.includes(id))).toBe(true);
     expect(run.content.track).toBe(variant.track);
     expect(run.score).toBe(100);
+    if ("mode" in variant) {
+      const [saved] = await sql<{ frozen: { options: { mode: string }; faang: { matrixStatus: string; input: unknown } }; matchReport: { workflowMetrics: { calls: unknown[]; attempts: { elapsedMs: number }[]; reportedTokenTotals: unknown } } }>('SELECT frozen,"matchReport" FROM "TailoringSelection" WHERE "postingId"=\'fictional-role\'');
+      expect(saved.frozen.options.mode).toBe("faang");
+      expect(saved.frozen.faang.matrixStatus).toBe("current");
+      expect(JSON.stringify(saved.frozen.faang.input)).toContain("Measured 20 fixture checks");
+      expect(saved.matchReport.workflowMetrics.calls).toHaveLength(3);
+      expect(saved.matchReport.workflowMetrics.attempts[0].elapsedMs).toBeGreaterThan(0);
+      expect(saved.matchReport.workflowMetrics.reportedTokenTotals).toBeNull();
+    }
     await page.reload();
     await expect(page.getByRole("heading", { name: "Pending submission (1)" })).toBeVisible();
     const documents = await sql<{ id: string; kind: string; format: string; text: string }>('SELECT id,kind,format,text FROM "TailoringRevision" ORDER BY kind DESC');

@@ -93,6 +93,17 @@ it("stores flexible title lists, explicit constraints and presentation overrides
   expect(within(screen.getByRole("form", { name: "Discovery and tailoring preferences" })).getByRole("status")).toHaveTextContent("Preferences saved");
 });
 
+it("selects SWE for FAANG and returns to V5 when Data is chosen", async () => {
+  render(<WorkflowPreferencesEditor themes={[]} initial={{ discovery: { roles: [], locations: [], workArrangements: [], excludedCompanies: [], minimumSalary: null, salaryCurrency: "USD", constraints: "" }, tailoring: { track: "auto", themeId: null, coverLetter: false } }} />);
+  expect(screen.getByLabelText("Tailoring mode")).toHaveValue("v5");
+  await userEvent.selectOptions(screen.getByLabelText("Tailoring mode"), "faang");
+  expect(screen.getByLabelText("Resume track")).toHaveValue("swe");
+  await userEvent.click(screen.getByRole("button", { name: "Save preferences" }));
+  await waitFor(() => expect(savePreferences).toHaveBeenCalledWith(expect.objectContaining({ tailoring: expect.objectContaining({ track: "swe", mode: "faang" }) })));
+  await userEvent.selectOptions(screen.getByLabelText("Resume track"), "data");
+  expect(screen.getByLabelText("Tailoring mode")).toHaveValue("v5");
+});
+
 it("saves explicit experience and exclusion controls without overwriting free-text preferences", async () => {
   render(<WorkflowPreferencesEditor themes={[]} initial={{
     discovery: { roles: ["Software Engineer"], locations: ["United States"], workArrangements: [], excludedCompanies: [], minimumSalary: 60000, salaryCurrency: "USD", constraints: "Prefer early career; salary per year." },

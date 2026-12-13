@@ -8,7 +8,9 @@ import { discoveryInputSchema, discoveryAnalysisSchema } from "../src/lib/discov
 import { analyzeWithCorrection, AnalysisValidationError, DISCOVERY_CONTEXT_MAX_BYTES } from "../src/lib/discovery/analysis-task";
 import { ExecutionError } from "./rpc";
 import { CodexAdapter } from "./codex";
+import {packetDraftSchema, semanticReviewSchema} from "../src/lib/evidence-packets/preparation-task";
 import { handleTailoringAI } from "./tailoring-ai";
+import { handleProjectMatrix } from "./project-matrix";
 import { handleTailoringRender } from "./tailoring-render";
 import { handleStatusReport } from "./status-report";
 import { handleWebSearch, closeWebSearch } from "./web-search";
@@ -56,7 +58,25 @@ const server = createServer(async (request, response) => {
   const path = request.url ?? "";
   const method = request.method;
   try {
-      if (await handleTailoringAI(request, response) || await handleTailoringRender(request, response) || await handleStatusReport(request, response) || await handleWebSearch(request, response)) return;
+    if (method === "POST" && path === "/evidence/prepare") {
+      const input = z.object({id:z.uuid(),stage:z.enum(["build","validate"]),prompt:z.string().min(1),model:z.string().max(160)}).strict().parse(await body(request, 8 * 1024 * 1024));
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      response.on("close", abort);
+      const schema = input.stage === "build" ? packetDraftSchema : semanticReviewSchema;
+      const executor = new CodexAdapter(undefined, undefined, 180_000, value => schema.parse(value), false, 512_000);
+      try {
+        const result = await executor.execute({id:input.id,prompt:input.prompt,model:input.model||undefined,outputSchema:z.toJSONSchema(schema)},controller.signal,()=>{});
+        if (!response.destroyed) json(response,{structured:result.structured,tokens:result.tokenConsumption??null});
+      } catch (error) {
+        if (!response.destroyed) json(response,{code:error instanceof ExecutionError?error.code:"transport",tokens:error instanceof ExecutionError?error.tokenConsumption:null},503);
+      } finally {
+        response.off("close",abort);
+        executor.close();
+      }
+      return;
+    }
+      if (await handleProjectMatrix(request, response) || await handleTailoringAI(request, response) || await handleTailoringRender(request, response) || await handleStatusReport(request, response) || await handleWebSearch(request, response)) return;
     if (method === "POST" && path === "/discovery/analyze") {
       const input = z.object({ posting: discoveryInputSchema, kb: z.unknown(), model: z.string().max(160) }).strict().parse(await body(request, DISCOVERY_CONTEXT_MAX_BYTES));
       const controller = new AbortController();

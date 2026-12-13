@@ -2,6 +2,25 @@ import { expect, test } from "@playwright/test";
 import { resetData, sql } from "./support";
 
 test.beforeEach(async () => { await resetData(); });
+test("FAANG mode persists for SWE and Data returns to V5", async ({ page }) => {
+  await page.goto("/knowledge");
+  const form = page.getByRole("form", { name: "Discovery and tailoring preferences" });
+  await form.getByLabel("Tailoring mode").selectOption("faang");
+  await expect(form.getByLabel("Resume track")).toHaveValue("swe");
+  await form.getByRole("button", { name: "Save preferences" }).click();
+  await expect(form.getByRole("status")).toHaveText("Preferences saved.");
+  await page.reload();
+  await expect(form.getByLabel("Tailoring mode")).toHaveValue("faang");
+  await expect(form.getByLabel("Resume track")).toHaveValue("swe");
+  await form.screenshot({ path: "runtime/stage-d-faang-preferences.png", animations: "disabled" });
+  await form.getByLabel("Resume track").selectOption("data");
+  await expect(form.getByLabel("Tailoring mode")).toHaveValue("v5");
+  await form.getByRole("button", { name: "Save preferences" }).click();
+  await expect(form.getByRole("status")).toHaveText("Preferences saved.");
+  await page.reload();
+  await expect(form.getByLabel("Tailoring mode")).toHaveValue("v5");
+  await expect(form.getByLabel("Resume track")).toHaveValue("data");
+});
 test("profile and context changes create complete snapshots without rewriting history", async ({ page }) => {
   await sql(`INSERT INTO "Project" (id,name,link,bullets,"updatedAt") VALUES ('m2-project','M2 Aurora','https://example.com/aurora','Built a fictional dashboard.',now())`);
   await page.goto("/knowledge");
@@ -26,4 +45,28 @@ test("profile and context changes create complete snapshots without rewriting hi
   expect(JSON.stringify((await sql<{ payload: object }>('SELECT payload FROM "KnowledgeSnapshot" ORDER BY version DESC LIMIT 1'))[0].payload)).toContain("Changed profile evidence.");
   await page.goto(`/knowledge?snapshot=${first.id}`);
   await expect(page.getByText(/Viewing version.*historical/)).toBeVisible();
+});
+
+test("project engineering notes persist separately without changing V5 evidence or snapshots", async ({ page }) => {
+  await sql(`INSERT INTO "Project" (id,name,link,bullets,"updatedAt") VALUES ('stage-b-project','Stage B Aurora','https://example.com/aurora','Built a fictional order API.',now())`);
+  await page.goto("/knowledge");
+  const first = (await sql<{ id: string; digest: string; payload: object }>('SELECT id,digest,payload FROM "KnowledgeSnapshot" ORDER BY version DESC LIMIT 1'))[0];
+  await page.getByText("Engineering context — Stage B Aurora", { exact: true }).click();
+  const form = page.getByRole("form", { name: "Engineering context for Stage B Aurora" });
+  await form.getByLabel("Problems and constraints").fill("Reject partial stock updates in this fictional demo.");
+  await form.getByLabel("Engineering decisions and reasoning").fill("A shared transaction groups order and inventory changes. This describes implementation, not a comparison of alternatives.");
+  await form.getByRole("button", { name: "Save engineering context" }).click();
+  await expect(form.getByRole("status")).toHaveText("Engineering context saved separately.");
+  const saved = (await sql<{ id: string; payload: object }>('SELECT id,payload FROM "ProjectEngineeringSnapshot" ORDER BY version DESC LIMIT 1'))[0];
+  await page.reload();
+  await page.getByText("Engineering context — Stage B Aurora", { exact: true }).click();
+  await expect(form.getByLabel("Problems and constraints")).toHaveValue("Reject partial stock updates in this fictional demo.");
+  await expect(form.getByLabel("Engineering decisions and reasoning")).toHaveValue(/shared transaction/);
+  const current = (await sql<{ id: string; digest: string; payload: object }>('SELECT id,digest,payload FROM "KnowledgeSnapshot" ORDER BY version DESC LIMIT 1'))[0];
+  expect(current).toEqual(first);
+  await form.getByLabel("Problems and constraints").fill("Updated fictional constraint.");
+  await form.getByRole("button", { name: "Save engineering context" }).click();
+  await expect(form.getByRole("status")).toHaveText("Engineering context saved separately.");
+  expect((await sql<{ payload: object }>('SELECT payload FROM "ProjectEngineeringSnapshot" WHERE id=$1', [saved.id]))[0].payload).toEqual(saved.payload);
+  await form.locator("..").screenshot({ path: "runtime/stage-b-engineering-context.png", animations: "disabled", style: "header { visibility: hidden; }" });
 });

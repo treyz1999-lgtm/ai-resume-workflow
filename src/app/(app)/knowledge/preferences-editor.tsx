@@ -52,7 +52,10 @@ export function WorkflowPreferencesEditor({ initial, themes }: { initial: Workfl
       <Card className="flex flex-col gap-4">
         <h2 className="text-xl font-medium">Tailoring defaults</h2>
         <p className="text-sm text-muted">LaTeX is the default. Auto lets the future tailoring agents choose SWE or Data from the role. You can choose either track explicitly.</p>
-        <Select label="Resume track" value={tailoring.track} onChange={event => setTailoring(current => ({ ...current, track: event.target.value as WorkflowPreferences["tailoring"]["track"] }))}><option value="auto">Auto</option><option value="swe">SWE</option><option value="data">Data</option></Select>
+        <Select label="Resume track" value={tailoring.track} onChange={event => setTailoring(current => ({ ...current, track: event.target.value as WorkflowPreferences["tailoring"]["track"], ...(event.target.value !== "swe" && current.mode === "faang" ? { mode: "v5" as const } : {}) }))}><option value="auto">Auto</option><option value="swe">SWE</option><option value="data">Data</option></Select>
+        <Select label="Tailoring mode" value={tailoring.mode ?? "v5"} hint="FAANG requires a current context matrix and uses it alongside the full project evidence and engineering context on the SWE track." onChange={event => setTailoring(current => ({ ...current, mode: event.target.value as "v5" | "faang", ...(event.target.value === "faang" ? { track: "swe" as const } : {}) }))}>
+          <option value="v5">V5</option><option value="faang">V6 (FAANG)</option>
+        </Select>
         <Select label="Presentation override" value={tailoring.themeId ?? ""} onChange={event => setTailoring(current => ({ ...current, themeId: event.target.value || null }))}>
           <option value="">V5 LaTeX (default)</option>{themes.map(theme => <option key={theme.id} value={theme.id}>{theme.name} — HTML theme</option>)}
         </Select>

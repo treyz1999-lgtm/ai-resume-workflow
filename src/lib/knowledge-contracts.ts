@@ -46,7 +46,8 @@ export const tailoringPreferencesSchema = z.object({
   track: z.enum(["auto", "swe", "data"]),
   themeId: z.string().min(1).max(200).nullable(),
   coverLetter: z.boolean(),
-}).strict();
+  mode: z.enum(["v5", "faang"]).optional(),
+}).strict().refine(value => value.mode !== "faang" || value.track === "swe", "FAANG tailoring is available for the SWE track only.");
 export const workflowPreferencesSchema = z.object({ discovery: discoveryPreferencesSchema, tailoring: tailoringPreferencesSchema }).strict();
 export type DiscoveryPreferences = z.infer<typeof discoveryPreferencesSchema>;
 export type TailoringPreferences = z.infer<typeof tailoringPreferencesSchema>;

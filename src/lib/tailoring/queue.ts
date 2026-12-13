@@ -7,6 +7,11 @@ import { captureKnowledgeSnapshot } from "@/lib/knowledge";
 import { DEFAULT_TAILORING_PREFERENCES, tailoringPreferencesSchema } from "@/lib/knowledge-contracts";
 import { configFrom, scanLock } from "@/lib/discovery/store";
 import type { FrozenInput, QueueStatus, QueueView } from "./contracts";
+import { freezeFaang } from "./faang-freeze";
+import {isCorrectableFitFailure} from "./recovery";
+import {freezeTailoringEvidenceInTransaction,PacketPublicationUnavailableError} from "../evidence-packets/storage";
+import {PACKET_GUIDANCE_DIGEST,PACKET_TAILORING_POLICY} from "./packet-tasks";
+import { lockPreparationQueue } from "../evidence-packets/preparation-lock";
 
 export const LEASE_MS = 90_000;
 export const asJson = (value: unknown) => value as Prisma.InputJsonValue;
@@ -22,12 +27,13 @@ export async function loadQueue(): Promise<QueueView> {
   const [control, rows] = await Promise.all([
     prisma.tailoringControl.findUnique({ where: { id: "queue" } }),
     prisma.tailoringSelection.findMany({ orderBy: { position: "asc" }, select: {
-      id: true, position: true, status: true, stage: true, error: true, score: true, generation: true,
+      id: true, position: true, status: true, stage: true, error: true, score: true, generation: true, matchReport:true,
       posting: { select: { company: true, role: true } }, revisions: { select: { id: true, kind: true, format: true, generation: true } },
     } }),
   ]);
   return { paused: control?.paused ?? false, rows: rows.map(row => ({ id: row.id, ...row.posting, position: row.position,
     status: row.status as QueueStatus, stage: row.stage, error: row.error, score: row.score,
+    ...((row.matchReport as {report?:{method?:string}}|null)?.report?.method===PACKET_TAILORING_POLICY ? {scoreKind:"simulated" as const} : {}),
     documents: row.status === "PENDING" ? row.revisions.filter(doc => doc.generation === row.generation) : [] })) };
 }
 export async function pauseQueue(paused: boolean) {
@@ -69,15 +75,20 @@ export async function retryRun(id: string) {
   await transaction(async tx => {
     const row = await tx.tailoringSelection.findFirst({ where: { id, status: { in: ["FAILED", "CANCELLED"] } } });
     if (!row) throw new ActionError("Only failed or cancelled preparations can be retried.");
-    const restartPlan = row.stage === "Update project library";
+    const restartPlan = row.stage === "Update project library" || row.stage === "Build context matrix" || row.stage === "Publish portfolio packets";
     const rewrite = row.stage === "Verification failed" || row.stage === "Revise document";
     const data: Prisma.TailoringSelectionUpdateInput = { status: "QUEUED", stage: "Waiting to retry", owner: null, leaseUntil: null, error: null, cancelRequested: false };
     if (restartPlan || rewrite) {
       const prior = Array.isArray(row.history) ? row.history : [];
-      data.history = asJson([...prior, { generation: row.generation, kbSnapshotId: row.kbSnapshotId, frozen: row.frozen, plan: row.plan, content: row.content, reason: row.error, report: row.matchReport }]);
+      const isV6=(row.frozen as {options?:{mode?:string}}|null)?.options?.mode==="faang";
+      const resume=rewrite&&isV6?await tx.tailoringRevision.findFirst({where:{runId:row.id,generation:row.generation,kind:"resume"},select:{text:true,verification:true}}):null;
+      const renderFeedback=resume?{text:resume.text,verification:resume.verification}:rewrite&&isV6&&row.error&&isCorrectableFitFailure(new Error(row.error))?{text:"",verification:{fitFailure:row.error}}:undefined;
+      data.history = asJson([...prior, { generation: row.generation, kbSnapshotId: row.kbSnapshotId, frozen: row.frozen, plan: row.plan, content: row.content, reason: row.error, report: row.matchReport,...(renderFeedback?{renderFeedback}:{}) }]);
       data.generation = { increment: 1 };
       data.content = Prisma.DbNull;
-      data.matchReport = Prisma.DbNull;
+      const previousReport=row.matchReport as {workflowMetrics?:unknown}|null;
+      // Reports are archived below, but cumulative usage must survive retries.
+      data.matchReport = previousReport?.workflowMetrics ? asJson({workflowMetrics:previousReport.workflowMetrics}) : Prisma.DbNull;
       if (restartPlan) {
         data.kbSnapshotId = null;
         data.frozen = Prisma.DbNull;
@@ -89,17 +100,18 @@ export async function retryRun(id: string) {
 }
 export async function claimRun(now = new Date()) {
   return transaction(async tx => {
+    await lockPreparationQueue(tx);
     const stale = { status: "RUNNING", leaseUntil: { lte: now } };
     await tx.tailoringSelection.updateMany({ where: { ...stale, cancelRequested: true }, data: { status: "CANCELLED", stage: "Cancelled", owner: null, leaseUntil: null } });
     await tx.tailoringSelection.updateMany({ where: stale, data: { status: "QUEUED", stage: "Recovering preparation", owner: null, leaseUntil: null } });
     if ((await tx.tailoringControl.findUnique({ where: { id: "queue" } }))?.paused) return null;
     if (await tx.tailoringSelection.count({ where: { status: "RUNNING" } })) return null;
+    if (await tx.evidencePreparationJob.count({where:{status:"RUNNING",leaseUntil:{gt:now}}})) return null;
     const row = await tx.tailoringSelection.findFirst({ where: { status: "QUEUED" }, orderBy: { position: "asc" }, include: { posting: true } });
     if (!row) return null;
     const owner = randomUUID();
     const state = { status: "RUNNING", stage: "Preparing", owner, leaseUntil: new Date(now.getTime() + LEASE_MS) };
     if (row.kbSnapshotId && row.frozen) return tx.tailoringSelection.update({ where: { id: row.id }, data: state });
-    const snapshot = await captureKnowledgeSnapshot(tx);
     const preference = await tx.setting.findUnique({ where: { key: "workflow.tailoring" } });
     let options = DEFAULT_TAILORING_PREFERENCES;
     if (preference) {
@@ -107,6 +119,25 @@ export async function claimRun(now = new Date()) {
     }
     const config = configFrom((await tx.discoveryControl.findUnique({ where: { id: "discovery" } }))?.config);
     const frozen: Omit<FrozenInput,"kb"> = { jd: row.posting.jd, role: row.posting.role, company: row.posting.company, preparedAt: now.toISOString(), provider: config.provider, model: config.model, options };
+    if(options.mode==="faang"&&options.track==="swe"&&process.env.DOSSIER_PACKET_TAILORING==="1") {
+      let packetEvidence;
+      try{packetEvidence=await freezeTailoringEvidenceInTransaction("swe",tx);}
+      catch(error){
+        if(!(error instanceof PacketPublicationUnavailableError))throw error;
+        await tx.tailoringSelection.update({where:{id:row.id},data:{status:"FAILED",stage:"Publish portfolio packets",error:error.message}});
+        return null;
+      }
+      frozen.packetEvidence=packetEvidence;
+      frozen.packetPolicy={version:PACKET_TAILORING_POLICY,guidanceDigest:PACKET_GUIDANCE_DIGEST,evidenceScope:"shortlist-and-roles"};
+      frozen.educationLayout="v5-graduation-year";
+      return tx.tailoringSelection.update({where:{id:row.id},
+        data:{...state,frozen:asJson(frozen),kbSnapshotId:packetEvidence.profileSnapshotId}});
+    }
+    const snapshot = await captureKnowledgeSnapshot(tx);
+    if (options.mode === "faang") {
+      frozen.faang = await freezeFaang(tx, snapshot);
+      frozen.educationLayout = "v5-graduation-year";
+    }
     return tx.tailoringSelection.update({ where: { id: row.id }, data: { ...state, frozen: asJson(frozen), kbSnapshotId: snapshot.id } });
   });
 }

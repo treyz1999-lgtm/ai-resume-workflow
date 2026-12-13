@@ -1,5 +1,9 @@
 # AI Resume Workflow contributor instructions
 
+## V2 planning context
+
+V2 packet-backed tailoring is implemented on `codex/v2-prepared-evidence-packets`. M4 and the V2 release are approved. See the [packet tailoring guide](docs/V2_M4_REVIEW.md), and [M5 release evidence](docs/V2_M5_REVIEW.md). V2 is the app release and V6 remains a tailoring mode. Preserve inherited uncommitted V6 work and follow the milestone approval and ownership rules below.
+
 ## Scope and milestone gates
 
 Implement the approved [V1 plan](docs/V1_PLAN.md). Current milestone: **V1 approved**. M0 was approved on October 28, 2026; M1 was approved November 2, 2026; M2 was approved and pushed November 3, 2026. M3 was approved and pushed at 4a80735. M4 was approved and pushed at 17ba146. M5 was approved and pushed at 8865604. M6 was approved and pushed at bdafd2b. M7 and the V1 push/tag were approved by the user on November 23, 2026. Fork release tag: workflow-v1.0.0. Do not claim a planned feature works before implementing and verifying it.

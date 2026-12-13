@@ -48,14 +48,27 @@ describe("importExport (E10-6)", () => {
       jd: "Fictional engineer", postingEvidence: {},
     } });
     const run = await prisma().tailoringSelection.create({ data: { postingId: posting.id, status: "RUNNING" } });
-    await prisma().knowledgeSnapshot.create({ data: { digest: "legacy-check", payload: { private: "old KB" } } });
+    const kb = await prisma().knowledgeSnapshot.create({ data: { digest: "legacy-check", payload: { private: "old KB" } } });
+    const project = await prisma().project.create({ data: { name: "Fictional supplement owner" } });
+    await prisma().projectEngineeringContext.create({ data: { projectId: project.id, problemsAndConstraints: "Fictional constraint" } });
+    const engineering = await prisma().projectEngineeringSnapshot.create({ data: { digest: "fictional-engineering", payload: { projects: [] } } });
+    await prisma().projectMatrixSnapshot.create({ data: {
+      kbSnapshotId: kb.id, engineeringSnapshotId: engineering.id, inputDigest: "fictional-input", policyVersion: "fixture@1",
+      provider: "fixture", model: "fixture", input: {}, payload: {},
+    } });
     await expect(importExport(prisma(), file)).rejects.toThrow("Pause or cancel");
     expect(await prisma().knowledgeSnapshot.count()).toBe(1);
+    expect(await prisma().projectEngineeringContext.count()).toBe(1);
+    expect(await prisma().projectEngineeringSnapshot.count()).toBe(1);
+    expect(await prisma().projectMatrixSnapshot.count()).toBe(1);
     await prisma().tailoringSelection.update({ where: { id: run.id }, data: { status: "PENDING" } });
     await importExport(prisma(), file);
     expect(await prisma().tailoringSelection.count()).toBe(0);
     expect(await prisma().discoveryPosting.count()).toBe(0);
     expect(await prisma().knowledgeSnapshot.count()).toBe(0);
+    expect(await prisma().projectEngineeringContext.count()).toBe(0);
+    expect(await prisma().projectEngineeringSnapshot.count()).toBe(0);
+    expect(await prisma().projectMatrixSnapshot.count()).toBe(0);
     expect(await prisma().backupPreparation.count()).toBe(0);
     expect(await prisma().setting.findUnique({ where: { key: "backup.completedCount" } })).toBeNull();
     expect(await prisma().application.count()).toBe(file.applications.length);

@@ -36,3 +36,14 @@ it("handles letter paragraphs and rejects duplicate statements in the same secti
   base.evidence.splice(1,0,{text:"Checked outputs.",quote:"Checked outputs.",sourceId:"role"});
   expect(() => editClaim(base,0,"Checked outputs.")).toThrow("duplicates");
 });
+
+it("keeps packet references grouped when editing a later repeated statement",()=>{
+  const base=make();
+  base.evidence[0].packetFacts=[{entryId:"role",factId:"f1"},{entryId:"role",factId:"f2"}];
+  base.evidence[0].quote="Reviewed 10 reports.\nThe reports were checked locally.";
+  base.evidence[1].packetFacts=[{entryId:"project",factId:"f1"}];
+  const next=editClaim(base,1,"Reviewed the 10 reports.");
+  expect(next.evidence[0]).toEqual(base.evidence[0]);
+  expect(next.resume.experience).toEqual(base.resume.experience);
+  expect(next.evidence[1]).toEqual({...base.evidence[1],text:"Reviewed the 10 reports."});
+});

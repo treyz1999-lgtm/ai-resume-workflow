@@ -43,6 +43,28 @@ let emails = 0;
 let last: Message[] = [];
 
 const answers: Record<string, (messages: Message[]) => unknown> = {
+  project_engineering_matrix: messages => {
+    const prompt = messages.find(message => message.role === "user")!.content;
+    const { input } = JSON.parse(prompt.slice(prompt.indexOf("\n\n{") + 2)) as {
+      input: { projects: { id: string }[]; sources: { id: string; projectId: string; field: string; text: string }[] };
+    };
+    // Deliberately fail inventory validation for the error-preservation browser case.
+    if (input.sources.some(source => source.text.includes("MATRIX_REJECT_FIXTURE"))) return { projects: [] };
+    return { projects: input.projects.map(project => {
+      const sources = input.sources.filter(source => source.projectId === project.id);
+      const implementation = sources.find(source => source.field === "bullets");
+      const problems = sources.find(source => source.field === "problemsAndConstraints");
+      const reasoning = sources.find(source => source.field === "decisionsAndReasoning");
+      const passage = (source: typeof implementation) => source ? {
+        text: source.text.slice(0, 3000), basis: "source_statement", references: [{ sourceId: source.id, quote: source.text.slice(0, 3000) }],
+      } : null;
+      return { projectId: project.id, gaps: [], accomplishments: implementation ? [{
+        id: "source-implementation", title: "Source-linked implementation", problem: passage(problems), constraints: [],
+        implementation: passage(implementation), reasoning: passage(reasoning), outcome: null, metrics: [], competencies: [],
+        lifecycle: [], limitations: [], relevantRoles: ["general-swe"], gaps: ["Candidate review remains necessary."],
+      }] : [] };
+    }) };
+  },
   email_status: messages => {
     const prompt = messages.find(message => message.role === "user")!.content;
     const input = JSON.parse(prompt.slice(prompt.indexOf("\n\n{") + 2)) as { targetId: string; messages: {id: string; subject: string; text: string}[] };

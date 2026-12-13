@@ -1,12 +1,27 @@
 import "server-only";
 import type { TailoringSelection } from "@/generated/prisma/client";
+import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 import { asJson, claimRun, LEASE_MS, ownedWrite } from "./queue";
-import { planProjects, editResume, reviewResume } from "./workflow";
+import { clarifyPacketPlan, planProjects, composeResume, editResume, reviewResume, reviewRenderedSpace } from "./workflow";
 import { renderTailoring } from "./render";
-import type { FrozenInput, RenderedDocument, SelectionPlan, TailoredContent } from "./contracts";
+import type { FrozenInput, RenderedDocument, ReviewResult, SelectionPlan, TailoredContent } from "./contracts";
+import { checkFrozenFaangParents } from "./faang-freeze";
+import type { TaskMetric } from "./metrics";
+import {assertProtectedSections} from "./grounding";
+import {isCorrectableFitFailure} from "./recovery";
+import {adjudicatePageSpace} from "./review-adjudication";
+import {evidenceDigest} from "../evidence-packets/contracts";
 
 export async function executeTailoring(run: TailoringSelection) {
+  const attemptStarted = Date.now();
+  const priorMetrics = (run.matchReport as { workflowMetrics?: { calls?: TaskMetric[]; attempts?: { startedAt: string; elapsedMs: number }[] } } | null)?.workflowMetrics;
+  const calls: TaskMetric[] = [...(priorMetrics?.calls ?? [])];
+  const attempts = [...(priorMetrics?.attempts ?? [])];
+  const metrics = () => ({ calls, attempts: [...attempts, { startedAt: new Date(attemptStarted).toISOString(), elapsedMs: Date.now()-attemptStarted }],
+    tokenCoverage: calls.length && calls.every(call => call.tokens !== null) ? "complete" : "partial-or-unavailable",
+    reportedTokenTotals: calls.some(call => call.tokens) ? calls.filter(call => call.tokens).reduce((sum, call) => ({inputTokens: sum.inputTokens+call.tokens!.inputTokens, outputTokens: sum.outputTokens+call.tokens!.outputTokens, cachedInputTokens: sum.cachedInputTokens+call.tokens!.cachedInputTokens, reasoningOutputTokens: sum.reasoningOutputTokens+call.tokens!.reasoningOutputTokens, totalTokens: sum.totalTokens+call.tokens!.totalTokens}), {inputTokens:0, outputTokens:0, cachedInputTokens:0, reasoningOutputTokens:0, totalTokens:0}) : null,
+    note: "Reported totals cover calls with usage only. Missing/failed-call consumption is unknown, not zero. Cached input is a subset of input; reasoning is a subset of output. Attempt wall time includes rendering/review and excludes queue wait." });
   const owner = run.owner!;
   const signal = new AbortController();
   let checking = false;
@@ -22,21 +37,47 @@ export async function executeTailoring(run: TailoringSelection) {
   heartbeat.unref?.();
   const save = (data: Parameters<typeof prisma.tailoringSelection.update>[0]["data"]) =>
     ownedWrite(run.id, owner, tx => tx.tailoringSelection.update({ where: { id: run.id }, data }));
+  const record = async (metric: TaskMetric) => { calls.push(metric); await save({ matchReport: asJson({ workflowMetrics: metrics() }) }); };
   try {
     const snapshot = await prisma.knowledgeSnapshot.findUniqueOrThrow({ where: { id: run.kbSnapshotId! } });
-    const input: FrozenInput = { ...(run.frozen as unknown as Omit<FrozenInput, "kb">), kb: snapshot.payload };
+    const frozen=run.frozen as unknown as Omit<FrozenInput,"kb">;
+    const input: FrozenInput = { ...frozen, kb: snapshot.payload, runtimeRunId:frozen.runtimeRunId ?? run.id };
+    if(input.packetEvidence){
+      const {exportDigest,...payload}=input.packetEvidence;
+      if(payload.profileSnapshotId!==snapshot.id||evidenceDigest(payload)!==exportDigest)throw Error("Frozen packet evidence was changed.");
+    }else await checkFrozenFaangParents(input, run.kbSnapshotId!);
     const previous = Array.isArray(run.history) ? run.history.at(-1) : null;
     if (previous && typeof previous === "object" && "reason" in previous && typeof previous.reason === "string") input.revisionFeedback = previous.reason;
     if (previous && typeof previous === "object" && "content" in previous && previous.content) input.priorContent = previous.content as unknown as TailoredContent;
+    if (previous && typeof previous === "object" && "renderFeedback" in previous && previous.renderFeedback) input.renderFeedback = previous.renderFeedback as unknown as FrozenInput["renderFeedback"];
+    // A validation failure after generation advance has no current PDF/content.
+    // A later explicit retry must retain the rejected baseline, identified as
+    // an older draft from these exact frozen sources rather than current geometry.
+    if(input.options.mode==="faang"&&(!input.priorContent||!input.renderFeedback)){
+      const baseline=Array.isArray(run.history)?run.history.toReversed().find(item=>item&&typeof item==="object"&&"frozen" in item&&JSON.stringify(item.frozen)===JSON.stringify(run.frozen)&&"content" in item&&item.content):undefined;
+      if(baseline&&typeof baseline==="object"){
+        if(!input.priorContent&&"content" in baseline)input.priorContent=baseline.content as unknown as TailoredContent;
+        if(!input.renderFeedback&&"renderFeedback" in baseline&&baseline.renderFeedback){
+          const feedback=baseline.renderFeedback as unknown as NonNullable<FrozenInput["renderFeedback"]>;
+          input.renderFeedback={text:feedback.text,verification:{...feedback.verification,feedbackBasis:"previous-draft",feedbackGeneration:"generation" in baseline?baseline.generation:null}};
+        }
+      }
+    }
     let plan = run.plan as unknown as SelectionPlan | null;
     if (!plan) {
       await save({ stage: "Comparing all projects" });
-      plan = await planProjects(input, signal.signal);
-      const projects = (input.kb as { projects: { id: string }[] }).projects;
-      const portfolio = new Set(projects.map(project => project.id));
-      if (plan.reviewed.length !== portfolio.size || new Set(plan.reviewed.map(p => p.id)).size !== portfolio.size || plan.reviewed.some(p => !portfolio.has(p.id))
-        || plan.selected.length !== 5 || new Set(plan.selected).size !== 5 || plan.selected.some(id => !portfolio.has(id))) throw new Error("The planner must review the complete portfolio and select five distinct supported projects.");
+      plan = await planProjects(input, signal.signal, record);
+      if(!input.packetEvidence){
+        const projects = (input.kb as { projects: { id: string }[] }).projects;
+        const portfolio = new Set(projects.map(project => project.id));
+        if (plan.reviewed.length !== portfolio.size || new Set(plan.reviewed.map(p => p.id)).size !== portfolio.size || plan.reviewed.some(p => !portfolio.has(p.id))
+          || plan.selected.length !== 5 || new Set(plan.selected).size !== 5 || plan.selected.some(id => !portfolio.has(id))) throw new Error("The planner must review the complete portfolio and select five distinct supported projects.");
+      }
       await save({ plan: asJson(plan) });
+    }
+    if(input.packetEvidence&&plan.packetPlan?.clarifications.length){
+      await save({stage:"Resolving focused Bookkeeper questions"});
+      plan=await clarifyPacketPlan(input,plan,signal.signal,async next=>{await save({plan:asJson(next)});},record);
     }
     let theme = run.themeSnapshot as Record<string, unknown> | null;
     if (input.options.themeId && !theme) {
@@ -46,24 +87,71 @@ export async function executeTailoring(run: TailoringSelection) {
       await save({ themeSnapshot: asJson(theme) });
     }
     let content = run.content as unknown as TailoredContent | null;
+    if (input.options.mode === "faang" && (!plan.approvedContent || (input.revisionFeedback && !content))) {
+      await save({stage:"Planner selecting accomplishments and exact wording"});
+      plan = await composeResume(input,plan,signal.signal,record);
+      await save({plan:asJson(plan)});
+    }
     if (!content) {
       await save({ stage: "Editing from frozen evidence" });
-      content = await editResume(input, plan, signal.signal);
+      content = await editResume(input, plan, signal.signal, record);
       await save({ content: asJson(content) });
     }
+    if(input.options.mode === "faang")assertProtectedSections(input,content);
     const revisions = await prisma.tailoringRevision.findMany({ where: { runId: run.id, generation: run.generation } });
     let documents: RenderedDocument[] = revisions.map(doc => ({ ...doc, kind: doc.kind as RenderedDocument["kind"], format: doc.format as RenderedDocument["format"], verification: doc.verification as Record<string, unknown> }));
-    if (!documents.length) {
+    let fitFailure:ReviewResult|null=null;
+    const renderAndStore=async():Promise<ReviewResult|null>=>{
       await save({ stage: "Rendering and inspecting documents" });
-      documents = await renderTailoring(content, theme, signal.signal);
+      try { documents = await renderTailoring(content!, theme, signal.signal); }
+      catch(error){
+        if(input.options.mode!=="faang"||!isCorrectableFitFailure(error))throw error;
+        documents=[];
+        return {verified:false,score:null,problems:[error.message],report:{fitFailure:error.message}};
+      }
       if (documents.length !== (input.options.coverLetter ? 2 : 1) || documents.filter(doc => doc.kind === "resume").length !== 1 ||
         documents.filter(doc => doc.kind === "letter").length !== Number(input.options.coverLetter)) throw new Error("The renderer did not return the requested documents.");
       await ownedWrite(run.id, owner, tx => tx.tailoringRevision.createMany({ data: documents.map(doc => ({
         ...doc, runId: run.id, generation: run.generation, pdf: new Uint8Array(doc.pdf), preview: new Uint8Array(doc.preview), verification: asJson(doc.verification), evidence: asJson(content!.evidence),
       })) }));
+      return null;
+    };
+    if (!documents.length) fitFailure=await renderAndStore();
+    const assessDraft=async()=>{
+      if(fitFailure)return fitFailure;
+      if(input.options.mode==="faang"&&!input.packetEvidence){
+        await save({stage:"Planner evaluating rendered page space"});
+        const space=await reviewRenderedSpace(input,plan!,content!,documents,signal.signal,record);
+        plan={...plan!,renderedSpaceReview:space};
+        await save({plan:asJson(plan)});
+      }
+      await save({stage:"Reviewing PDF evidence and crafting"});
+      const review=await reviewResume(input,plan!,content!,documents,signal.signal,record);
+      return input.options.mode==="faang"&&!input.packetEvidence?adjudicatePageSpace(review,plan!.renderedSpaceReview):review;
+    };
+    let assessed = await assessDraft();
+    // Planner owns semantic corrections; editor applies them; independent reviewer
+    // rechecks. Each revision is retained, and the three worker contexts continue.
+    const previousCorrections=Array.isArray(run.history)?run.history.filter(h=>h&&typeof h==='object'&&'v6AutoCorrection' in h&&h.v6AutoCorrection===true&&'frozen' in h&&JSON.stringify(h.frozen)===JSON.stringify(run.frozen)).length:0;
+    for (let correction=previousCorrections; input.options.mode === "faang" && !assessed.verified && correction<2; correction++) {
+      const nextGeneration=run.generation+1;
+      const rendered=documents.find(doc=>doc.kind==="resume");
+      const renderFeedback=rendered?{text:rendered.text,verification:rendered.verification}:fitFailure?{text:"",verification:{fitFailure:fitFailure.problems.join(" ")}}:undefined;
+      const history=[...(Array.isArray(run.history)?run.history:[]),{generation:run.generation,kbSnapshotId:run.kbSnapshotId,frozen:run.frozen,plan,content,report:assessed,reason:assessed.problems.join(" "),v6AutoCorrection:true,...(renderFeedback?{renderFeedback}:{})}];
+      await save({history:asJson(history),generation:nextGeneration,content:Prisma.DbNull,stage:"Planner resolving fit and review findings"});
+      run.history=asJson(history) as typeof run.history;
+      run.generation=nextGeneration;
+      input.revisionFeedback=assessed.problems.join("\n"); input.priorContent=content;
+      input.renderFeedback=renderFeedback;
+      plan=await composeResume(input,plan,signal.signal,record);
+      await save({plan:asJson(plan),content:Prisma.DbNull,stage:"Editor applying planner correction"});
+      content=await editResume(input,plan,signal.signal,record);
+      assertProtectedSections(input,content);
+      await save({content:asJson(content),stage:"Rendering corrected document"});
+      fitFailure=await renderAndStore();
+      assessed=await assessDraft();
     }
-    await save({ stage: "Reviewing PDF evidence and match" });
-    const review = await reviewResume(input, plan, content, documents, signal.signal);
+    const review = { ...assessed, runtimeCompletedAt:new Date().toISOString(), workflowMetrics: metrics() };
     await ownedWrite(run.id, owner, async tx => {
       await tx.tailoringRevision.updateMany({ where: { runId: run.id, generation: run.generation }, data: { matchReport: asJson(review) } });
       const ready = review.verified && review.problems.length === 0;
@@ -77,11 +165,12 @@ export async function executeTailoring(run: TailoringSelection) {
     });
   } catch (error) {
     const active = { id: run.id, owner, status: "RUNNING", leaseUntil: { gt: new Date() } };
-    await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: true }, data: { status: "CANCELLED", stage: "Cancelled", owner: null, leaseUntil: null } });
+    await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: true }, data: { status: "CANCELLED", stage: "Cancelled", matchReport: asJson({ workflowMetrics: metrics() }), owner: null, leaseUntil: null } });
     const message = error instanceof Error ? error.message.slice(0, 1000) : "Preparation failed.";
-    const stage = /^(Preparation needs five projects|Add a name to the validated profile)/.test(message) ? "Update project library" :
-      /overflow|printable page|one page|required hyperlink|missing protected fields|font cannot render/i.test(message) ? "Revise document" : "Preparation blocked";
-    await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: false }, data: { status: "FAILED", stage, error: message, owner: null, leaseUntil: null } });
+    const stage = /^V6 requires a current context matrix/.test(message) ? "Build context matrix" :
+      /^(Preparation needs five projects|Add a name to the validated profile)/.test(message) ? "Update project library" :
+      /FAANG claim cites|A claim references unsupported source evidence|Claim contains a metric absent|Unknown profile skill|overflow|printable page|one page|required hyperlink|missing protected fields|font cannot render/i.test(message) ? "Revise document" : "Preparation blocked";
+    await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: false }, data: { status: "FAILED", stage, error: message, matchReport: asJson({ workflowMetrics: metrics() }), owner: null, leaseUntil: null } });
   } finally { clearInterval(heartbeat); signal.abort(); }
 }
 

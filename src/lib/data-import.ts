@@ -1,10 +1,12 @@
 import "server-only";
 import { scanLock } from "@/lib/discovery/store";
+import { lockPreparationQueue } from "@/lib/evidence-packets/preparation-lock";
 
 import { Prisma, type PrismaClient } from "@/generated/prisma/client";
 import { encryptApiKey } from "@/lib/ai/api-key";
 import { EXPORT_FORMAT, EXPORT_SCHEMA_VERSION, EXPORT_SCHEMA_VERSIONS, exportSchema, INSTALL_SETTINGS, SECRET_SETTINGS, type DossierExport } from "@/lib/data-export";
 import { encryptSecret, JOB_SOURCE_KEY } from "@/lib/secrets";
+import {clearEvidenceStorage} from "./evidence-packets/storage";
 
 // Restoring from an export file (E10-6, SET-10): everything is replaced in
 // one transaction, so a failure changes nothing. The caller backs up the
@@ -89,10 +91,13 @@ export async function importExport(db: PrismaClient, data: DossierExport): Promi
     async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(7710001)`;
       await scanLock(tx);
+      await lockPreparationQueue(tx);
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(2801029)`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(2802026)`;
       if (await tx.tailoringSelection.count({ where: { status: "RUNNING" } }) ||
         await tx.discoveryScan.count({ where: { status: "RUNNING" } }) ||
-        await tx.executionRun.count({ where: { status: "RUNNING" } })) {
+        await tx.executionRun.count({ where: { status: "RUNNING" } }) ||
+        await tx.evidencePreparationJob.count({ where: { status: "RUNNING", leaseUntil: { gt: new Date() } } })) {
         throw new Error("Pause or cancel active work before importing legacy data.");
       }
       await tx.tailoringSubmission.deleteMany();
@@ -102,8 +107,12 @@ export async function importExport(db: PrismaClient, data: DossierExport): Promi
       await tx.discoveryScan.deleteMany();
       await tx.discoveryPosting.deleteMany();
       await tx.discoveryControl.deleteMany();
+      await clearEvidenceStorage(tx);
+      await tx.projectMatrixSnapshot.deleteMany();
       await tx.knowledgeDetail.deleteMany();
       await tx.knowledgeSnapshot.deleteMany();
+      await tx.projectEngineeringContext.deleteMany();
+      await tx.projectEngineeringSnapshot.deleteMany();
       await tx.resumeAsset.deleteMany();
       await tx.executionRun.deleteMany();
       // Out with the old. Applications take their history, documents, chat,

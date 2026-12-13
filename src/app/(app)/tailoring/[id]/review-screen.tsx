@@ -14,6 +14,10 @@ import { revise, submitDocuments } from "./actions";
 
 const field = "block mt-1 w-full rounded-control border border-line bg-surface p-2 text-ink";
 const kindName = (kind: string) => kind === "letter" ? "Cover letter" : "Resume";
+function scoreLabel(report:DocumentReview["revisions"][number]["matchReport"]){
+  if(typeof report?.score!=="number")return "";
+  return typeof report.report.simulatedGrade==="number" ? " · Simulated grade "+report.score+"/100" : " · "+report.score+"% alignment";
+}
 
 function MatchReport({ report }: { report: Record<string, unknown> }) {
   const requirements = Array.isArray(report.requirements) ? report.requirements : [];
@@ -50,7 +54,7 @@ function RevisionDocument({ doc }: { doc: DocumentReview["revisions"][number] })
       <details><summary>Evidence mappings</summary><dl>{doc.evidence.map((e, i) =>
         <div key={i} className="mt-2"><dt>{e.text}</dt><dd className="text-sm text-muted">{e.quote} · {e.sourceId}</dd></div>
       )}</dl></details>
-      {doc.matchReport?.report && <details><summary>Match report{doc.matchReport.score != null && " · " + doc.matchReport.score + "%"}</summary><MatchReport report={doc.matchReport.report} /></details>}
+      {doc.matchReport?.report && <details><summary>Match report{scoreLabel(doc.matchReport)}</summary><MatchReport report={doc.matchReport.report} /></details>}
     </>}
   </section>;
 }
@@ -107,7 +111,7 @@ export function ReviewScreen({ data, initialVersion = null }: { data: DocumentRe
         {data.error && <p role="alert">{data.error}</p>}
         {data.applicationId ? <Card><Link className="underline" href={"/applications/" + data.applicationId}>View submitted application</Link></Card> :
         data.status === "PENDING" && resume && <Card className="space-y-3">
-          <h2 className="text-xl">Mark submitted</h2><p>Record resume version {selected}{typeof resume.matchReport?.score === "number" && " · " + resume.matchReport.score + "% alignment"}.</p>
+          <h2 className="text-xl">Mark submitted</h2><p>Record resume version {selected}{scoreLabel(resume.matchReport)}.</p>
           <label>Submission date<input className={field} type="date" value={date} onChange={e => setDate(e.target.value)} /></label>
           {letter && <label className="block"><input type="checkbox" checked={includeLetter} onChange={e => setIncludeLetter(e.target.checked)} /> Include cover letter version {selected}</label>}
           <Button disabled={busy || !date} onClick={() => perform(() => submitDocuments({ id:data.id, resume:resume.id, letter:includeLetter && letter ? letter.id : null, date }), "Submission recorded.")}>Mark submitted</Button>

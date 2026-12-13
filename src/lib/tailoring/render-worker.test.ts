@@ -14,6 +14,12 @@ it("rejects arbitrary TeX, invalid destinations and repeated project identities 
   ]) await expect(run({ ...input, resume: { ...fictionalResume, projects } })).rejects.toThrow();
 });
 describe.skipIf(process.env.M4_COMPILER_TESTS !== "1")("local worker compiler", () => {
+  it("verifies unchanged text when LaTeX turns an ASCII apostrophe into a typographic one", async () => {
+    const project = { ...fictionalResume.projects[0], bullets: ["Checked another account's access rules."] };
+    const doc = await run({ ...input, resume: { ...fictionalResume, projects: [project] } });
+    expect(doc.text).toMatch(/another account[’']s access rules/);
+  }, 60_000);
+
   it("compiles both presets and a letter with valid editable sources and checked destinations", async () => {
     const swe = await run(input);
     const data = await run({ ...input, track: "data" });

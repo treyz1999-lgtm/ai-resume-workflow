@@ -98,7 +98,8 @@ export function TailoringScreen({ view }: { view: QueueView }) {
         {!pending.length && <p className="text-sm text-muted">Verified documents appear here for your review.</p>}
         {pending.map(row => <div key={row.id} className="flex flex-col gap-2 border-t border-line pt-3">
           <p className="font-medium">{jobName(row)}</p>
-          <p className="text-sm text-muted">Verified{row.score !== null && " · Resume evidence alignment " + row.score + "%"}</p>
+          <p className="text-sm text-muted">Verified{row.score !== null && (row.scoreKind==="simulated"
+            ? " · Simulated grade "+row.score+"/100" : " · Resume evidence alignment "+row.score+"%")}</p>
           <Link className="underline" href={"/tailoring/" + row.id}>Review documents</Link>
           <Documents documents={row.documents} />
         </div>)}
