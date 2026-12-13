@@ -14,7 +14,8 @@ import {packetExample} from "../evidence-packets/examples";
 import {packetContentDigest} from "../evidence-packets/contracts";
 import {packetPreparationInput,publishPreparedBundle,requestPreparedSources,savePacketRevision} from "../evidence-packets/storage";
 import { claimPreparation, schedulePreparation, setPreparationEnabled } from "../evidence-packets/preparation";
-import { PACKET_GUIDANCE_DIGEST, PACKET_TAILORING_POLICY, packetGuidanceFor, packetTaskInstructions } from "./packet-tasks";
+import { PACKET_GUIDANCE_DIGEST, PACKET_TAILORING_POLICY, packetGuidanceFor, packetReviewResult, packetTaskInstructions } from "./packet-tasks";
+import { QUALITY_WEIGHTS } from "./quality-rubric";
 
 const db = vi.hoisted(() => ({ client: undefined as ReturnType<typeof createTestClient> | undefined }));
 vi.mock("@/lib/prisma", async () => {
@@ -74,9 +75,29 @@ afterAll(() => prisma().$disconnect());
 
 it("keeps the guidance from an already frozen M4 run available for replay", () => {
   const historicalDigest = "a104965eb6e55ae7eb3f4c55aa6467a84d2eca49ac2ae31438dfa1aa42be1e76";
+  const releaseDigest = "7243ccc3cfd12dddce6d4ee3eafe53c1dd86b07d42f76894dfe4ad36d40e9826";
   expect(packetGuidanceFor(PACKET_TAILORING_POLICY, historicalDigest)).toBe(packetTaskInstructions);
-  expect(packetGuidanceFor(PACKET_TAILORING_POLICY, PACKET_GUIDANCE_DIGEST)).not.toBe(packetTaskInstructions);
+  const prior = packetGuidanceFor(PACKET_TAILORING_POLICY, releaseDigest);
+  const current = packetGuidanceFor(PACKET_TAILORING_POLICY, PACKET_GUIDANCE_DIGEST);
+  expect(prior).toBeDefined();
+  expect(current?.compose).toContain("Give each bullet one coherent engineering accomplishment");
+  expect(current?.review).toContain("Inspect every rendered Experience and Projects bullet");
+  expect(current).not.toBe(prior);
+  expect(current?.compose).toContain("Compare credible three-, four- and five-project compositions");
   expect(packetGuidanceFor(PACKET_TAILORING_POLICY, "invalid")).toBeUndefined();
+});
+
+it("requires rendered allocation review independently of the simulated grade", () => {
+  const response = {problems:[],criteria:QUALITY_WEIGHTS};
+  expect(packetReviewResult(response).problems).toEqual([]);
+  expect(() => packetReviewResult(response,true)).toThrow();
+  const result=packetReviewResult({...response,pageAllocation:{
+    decision:"revise",currentAllocation:"Three single-bullet projects and seven usable lines.",
+    strongestAlternative:"Add a grounded failure-handling bullet to the integration project.",
+    reason:"The addition demonstrates a distinct requirement and plausibly fits.",
+  }},true);
+  expect(result.score).toBe(100);
+  expect(result.problems[0]).toContain("failure-handling");
 });
 
 it("serializes preparation and tailoring claims", async () => {

@@ -7,7 +7,7 @@ import { CodexAdapter } from "./codex";
 import { ExecutionError } from "./rpc";
 import { schemaFor, taskPrompt, type Task } from "../src/lib/tailoring/tasks";
 import {
-  packetGuidanceFor, packetTaskSchemas, type PacketTask,
+  packetGuidanceFor, packetSchemaFor, type PacketTask,
 } from "../src/lib/tailoring/packet-tasks";
 
 const adapter = new CodexAdapter(undefined,undefined,180000,value=>value);
@@ -75,7 +75,7 @@ export async function handleTailoringAI(request:IncomingMessage,response:ServerR
     const agent = mode !== "v5" ? await loadAgentCheckpoint(task, data, model) : null;
     const resumed = Boolean(agent?.checkpoint);
     const skillIds=mode==="faang"&&(task==="compose"||task==="edit")?z.object({skills:z.array(z.object({id:z.string().min(1)}))}).parse(data.kb).skills.map(skill=>skill.id):undefined;
-    const taskSchema = packetTask ? packetTaskSchemas[packetTask] : schemaFor(task as Task,mode==="v5"?"v5":"faang",skillIds);
+    const taskSchema = packetTask ? packetSchemaFor(packetTask,data.guidanceDigest) : schemaFor(task as Task,mode==="v5"?"v5":"faang",skillIds);
     const prompt=packetTask && packetInstructions
       ? packetInstructions[packetTask]+"\n\n"+JSON.stringify(Object.fromEntries(Object.entries(data).filter(([key])=>key!=="_runtime")))
       : taskPrompt(task as Task,data,mode==="v5"?"v5":"faang");

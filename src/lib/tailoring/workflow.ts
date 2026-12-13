@@ -13,7 +13,7 @@ import {packetPromptEvidence} from "./packet-grounding";
 import {buildPacketContent} from "./packet-content";
 import {
   checkPacketDraft,checkPacketEdit,checkPacketPlan,packetGuidanceFor,PACKET_TAILORING_POLICY,
-  bookkeeperAnswerSchema,bookkeeperReviewSchema,packetDraftSchema,packetQualityCriteria,packetReviewResult,packetTaskSchemas,type PacketTask,
+  bookkeeperAnswerSchema,bookkeeperReviewSchema,packetDraftSchema,packetQualityCriteria,packetReviewResult,packetSchemaFor,usesPacketAllocationReview,type PacketTask,
 } from "./packet-tasks";
 import {resolvePacketEvidence,saveValidatedBookkeeperAnswer} from "../evidence-packets/storage";
 import {QUALITY_WEIGHTS} from "./quality-rubric";
@@ -71,7 +71,7 @@ async function execute(task: Task|PacketTask, input: FrozenInput, data: unknown,
     const messages:Record<string,string>={auth:"Reconnect ChatGPT in Connections and retry this preparation.",quota:"The Codex usage limit was reached. Retry this preparation after reset.",context:"The tailoring request exceeded the model context capacity. Evidence was not truncated; reduce duplicated request context before retrying.",cancelled:"Tailoring was cancelled.","invalid-result":"Codex returned an invalid structured tailoring result."};
     throw new Error(messages[result.code]??"Codex could not complete this tailoring stage. Retry after checking Connections.");
   }
-  const parsed = (packetTask?packetTaskSchemas[packetTask]:schemaFor(task as Task,mode)).parse(result); outcome = "completed"; return parsed;
+  const parsed = (packetTask?packetSchemaFor(packetTask,packetPolicy?.guidanceDigest):schemaFor(task as Task,mode)).parse(result); outcome = "completed"; return parsed;
   } finally {
     await record?.({task, startedAt: new Date(start).toISOString(), elapsedMs: Date.now()-start, provider: input.provider, model: input.model, outcome, tokens, ...(agent ? { agent } : {})});
   }
@@ -266,12 +266,14 @@ export function assessReview(input:FrozenInput, content:TailoredContent, documen
 export async function reviewResume(input:FrozenInput,plan:SelectionPlan,content:TailoredContent,documents:RenderedDocument[],signal:AbortSignal,record?: MetricRecorder):Promise<ReviewResult>{
   if(input.packetEvidence){
     const shortlist=input.packetPolicy?.evidenceScope === "shortlist-and-roles" ? plan.selected : undefined;
-    const {problems,score}=packetReviewResult(await execute("review",input,{
+    const requireAllocation=usesPacketAllocationReview(input.packetPolicy?.guidanceDigest);
+    const {problems,score,allocation}=packetReviewResult(await execute("review",input,{
       jd:input.jd,evidence:packetPromptEvidence(input.packetEvidence,shortlist),requirements:plan.packetPlan?.requirements,
       shortlist:plan.selected,bookkeeper:plan.packetClarifications,
       qualityRubric:{maximumPoints:QUALITY_WEIGHTS,criteria:packetQualityCriteria},
+      ...(requireAllocation ? {allocationReview:allocationContext(content)} : {}),
       content,documents:documents.map(doc=>({kind:doc.kind,text:doc.text,verification:doc.verification})),
-    },signal,record));
+    },signal,record),requireAllocation);
     const resume=documents.find(doc=>doc.kind==="resume");
     const shown=pdfMatcher(resume?.text??"");
     const expected=[content.resume.contact.name,...content.resume.projects.flatMap(item=>[item.name,...item.bullets]),
@@ -280,7 +282,7 @@ export async function reviewResume(input:FrozenInput,plan:SelectionPlan,content:
     if(expected.some(item=>item.trim()&&!shown(item)))problems.push("Approved or protected resume content is missing from PDF text.");
     const letter=documents.find(doc=>doc.kind==="letter");
     if(content.letter?.paragraphs.some(item=>!pdfMatcher(letter?.text??"")(item)))problems.push("Approved cover letter text is missing from its PDF.");
-    return {verified:problems.length===0,problems,score,report:{method:PACKET_TAILORING_POLICY,basis:"final resume PDF",simulatedGrade:score}};
+    return {verified:problems.length===0,problems,score,report:{method:PACKET_TAILORING_POLICY,basis:"final resume PDF",simulatedGrade:score,...(allocation?{pageAllocation:allocation}:{})}};
   }
   const data={kb:input.kb,jd:input.jd,options:input.options,plan,content,documents:documents.map(d=>({kind:d.kind,text:d.text,verification:d.verification})),...(input.options.mode === "faang" ? {faang:input.faang,reviewContract:{
     validOriginalSourceIds:[...inputInventory(input).sources.keys()],

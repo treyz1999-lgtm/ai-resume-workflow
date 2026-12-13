@@ -2,6 +2,9 @@ import {z} from "zod";
 import {checkPacketClaim, packetClaimSchema, type FrozenPacketEvidence} from "./packet-grounding";
 import {QUALITY_WEIGHTS, scoreResumeQuality} from "./quality-rubric";
 import {evidenceDigest} from "../evidence-packets/contracts";
+import {FAANG_GUIDANCE_V06} from "./faang-guidance-v06";
+import {V67_REFINEMENTS} from "./faang-guidance-v67";
+import {V6_ALLOCATION_REFINEMENTS} from "./faang-guidance-allocation";
 
 export const PACKET_TAILORING_POLICY = "faang-packet-tailoring@1";
 
@@ -69,9 +72,22 @@ export const packetReviewSchema = z.object({
   criteria:reviewCriteria,
 }).strict();
 
-export function packetReviewResult(raw:unknown) {
-  const review=packetReviewSchema.parse(raw);
-  return {problems:review.problems, score:scoreResumeQuality(review.criteria)};
+const allocationReviewSchema = packetReviewSchema.extend({
+  pageAllocation: z.object({
+    decision: z.enum(["retain","revise"]),
+    currentAllocation: line,
+    strongestAlternative: line,
+    reason: line,
+  }).strict(),
+}).strict();
+
+export function packetReviewResult(raw:unknown, requireAllocation=false) {
+  const assessed=requireAllocation ? allocationReviewSchema.parse(raw) : undefined;
+  const review=assessed ?? packetReviewSchema.parse(raw);
+  const allocation=assessed?.pageAllocation;
+  const problems=[...review.problems];
+  if(allocation?.decision==="revise")problems.push("Page allocation: "+allocation.strongestAlternative+" "+allocation.reason);
+  return {problems, score:scoreResumeQuality(review.criteria), allocation};
 }
 
 export function checkPacketPlan(frozen:FrozenPacketEvidence, jd:string, raw:unknown):PacketPlan {
@@ -167,19 +183,41 @@ const releaseInstructions = {
   review: packetTaskInstructions.review + " Check whether generic duties, inherited suite counts or implementation jargon displaced a concrete candidate-owned outcome or scoped validation. Compare materially stronger alternatives in all supplied work packets and shortlisted projects. Ground any omission in an eligible fact, explain its job relevance, and identify what can be shortened or replaced.",
 };
 
-function guidanceDigest(instructions: typeof releaseInstructions) {
+function guidanceDigest(instructions: typeof releaseInstructions, schemas=packetTaskSchemas as Record<PacketTask,z.ZodType>) {
   return evidenceDigest({
     instructions,criteria:packetQualityCriteria,weights:QUALITY_WEIGHTS,
-    schemas:Object.fromEntries(Object.entries(packetTaskSchemas).map(([task,schema])=>[task,z.toJSONSchema(schema)])),
+    schemas:Object.fromEntries(Object.entries(schemas).map(([task,schema])=>[task,z.toJSONSchema(schema)])),
   });
 }
 
 const initialGuidanceDigest=guidanceDigest(packetTaskInstructions);
-export const PACKET_GUIDANCE_DIGEST=guidanceDigest(releaseInstructions);
+const craftReviewInstructions = {
+  ...releaseInstructions,
+  compose: releaseInstructions.compose + " Give each bullet one coherent engineering accomplishment. Keep an action, its mechanism, and validation of that same behavior together. Split independent contributions when they have different engineering purposes, ownership, or proof. For example, initial product reads and request validation are a different accomplishment from the later transaction and its inventory tests. Deployment checks are a different accomplishment from regression tests for a search fix. Compare the actual bullets in a leaner allocation with a broader one. If keeping another project would compress stronger evidence, shorten a weaker contribution or use fewer projects. Use available space for relevant engineering detail.",
+  review: releaseInstructions.review + " Inspect every rendered Experience and Projects bullet for independent accomplishments packed together. Where separation materially improves clarity or attribution, name both contributions and request a concrete split, deletion, or page reallocation. Test the value of the least relevant selected project against more space for stronger evidence. Use measured space as an estimate and verify fit after correction. A one-page result and a high grade do not satisfy these checks. Accept coherent bullets that pair the work with its direct validation.",
+};
+const releaseGuidanceDigest=guidanceDigest(releaseInstructions);
+const craftReviewDigest=guidanceDigest(craftReviewInstructions);
+const writingGuide=FAANG_GUIDANCE_V06.slice(FAANG_GUIDANCE_V06.indexOf("## 1. The writing standard"),FAANG_GUIDANCE_V06.indexOf("## 8.")).trim();
+const editorialGuidance="\n\nApply the established FAANG editorial guidance below. Adapt only the evidence plumbing and response fields: use packet facts instead of matrix or original-source passages, request missing details through the Bookkeeper, put compositionReason and alternatives into allocationReason, and put rendered space and crafting findings into pageAllocation and problems. Apply rendered-space rules during the existing final review. Follow the packet output schema.\n"+writingGuide+"\n"+V67_REFINEMENTS+"\n"+V6_ALLOCATION_REFINEMENTS;
+const allocationGuidance="\n\nCompare a concrete broader and deeper allocation across the entire editable page. Inspect each one-bullet project: identify a second distinct supported accomplishment, or explain why the single-bullet project adds more role-relevant evidence than expanding another project or Experience. Compare useful depth on selected projects before filling space with another project. Examine remaining usable space after rendering. Identify the exact addition, split or exchange when stronger evidence fits plausibly. Consider substitutions even on a full page. Keep ordinary breathing room when the alternative adds no value. Never pad, impose a bullet quota, or infer evidence.";
+const fullCraftInstructions={
+  ...craftReviewInstructions,
+  plan:craftReviewInstructions.plan+editorialGuidance+"\nUse up to five shortlisted candidates to preserve options. The shortlist is not the final project count.",
+  compose:craftReviewInstructions.compose+editorialGuidance+allocationGuidance+" Record which concrete alternative lost and why in allocationReason.",
+  review:craftReviewInstructions.review+editorialGuidance+allocationGuidance+" Complete pageAllocation independently of the grade. In currentAllocation, account for the one-bullet projects and measured space. In strongestAlternative, specify a concrete expansion or exchange and the relevant evidence, or explain why none is defensible. If a material improvement is available, return decision revise even if the resume otherwise scores well.",
+};
+const fullCraftSchemas={...packetTaskSchemas,review:allocationReviewSchema};
+export const PACKET_GUIDANCE_DIGEST=guidanceDigest(fullCraftInstructions,fullCraftSchemas);
+export const usesPacketAllocationReview=(digest:unknown)=>digest===PACKET_GUIDANCE_DIGEST;
+export const packetSchemaFor=(task:PacketTask,digest:unknown)=>
+  (usesPacketAllocationReview(digest)?fullCraftSchemas:packetTaskSchemas)[task];
 
 export function packetGuidanceFor(policy: unknown, digest: unknown) {
   if(policy!==PACKET_TAILORING_POLICY)return undefined;
-  if(digest===PACKET_GUIDANCE_DIGEST)return releaseInstructions;
+  if(digest===PACKET_GUIDANCE_DIGEST)return fullCraftInstructions;
+  if(digest===craftReviewDigest)return craftReviewInstructions;
+  if(digest===releaseGuidanceDigest)return releaseInstructions;
   if(digest===initialGuidanceDigest)return packetTaskInstructions;
   return undefined;
 }
