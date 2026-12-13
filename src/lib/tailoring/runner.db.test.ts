@@ -200,12 +200,40 @@ it("automatically repairs an initial V6 page overflow before independent review"
   expect(await revisions(run.id)).toHaveLength(1);
 });
 
+it("keeps two editorial corrections after three page-fit corrections",async()=>{
+  const run=await claimPreparedV6();
+  const overflow=new Error("The rendered document must fit one page. Rendered pages: 2.");
+  for(let i=0;i<3;i++)vi.mocked(renderTailoring).mockRejectedValueOnce(overflow);
+  for(let i=0;i<2;i++)vi.mocked(reviewResume).mockResolvedValueOnce({
+    verified:false,problems:["Restore supported evidence."],score:90,report:{},
+  });
+  await executeTailoring(run);
+  const saved=await row(run.id);
+  expect(saved.status).toBe("PENDING");
+  expect(renderTailoring).toHaveBeenCalledTimes(6);
+  expect(reviewResume).toHaveBeenCalledTimes(3);
+  expect((saved.history as {correctionKind:string;v6AutoCorrection?:boolean}[]).filter(h=>h.v6AutoCorrection).map(h=>h.correctionKind))
+    .toEqual(["fit","fit","fit","editorial","editorial"]);
+});
+
+it("recognizes fit corrections stored before separate budgets",async()=>{
+  const run=await claimPreparedV6();
+  const fitFailure="The rendered document must fit one page. Rendered pages: 2.";
+  const old={v6AutoCorrection:true,frozen:run.frozen!,report:{report:{fitFailure}}};
+  run.history=JSON.parse(JSON.stringify([old,old]));
+  vi.mocked(renderTailoring).mockRejectedValueOnce(new Error(fitFailure));
+  vi.mocked(reviewResume).mockResolvedValueOnce({verified:false,problems:["Missing contribution"],score:null,report:{}});
+  await executeTailoring(run);
+  expect(await row(run.id)).toMatchObject({status:"PENDING"});
+  expect(renderTailoring).toHaveBeenCalledTimes(3);
+  expect(reviewResume).toHaveBeenCalledTimes(2);
+});
 it("bounds repeated V6 fit corrections and never publishes an overflow",async()=>{
   const run=await claimPreparedV6();const initialGeneration=run.generation;
   vi.mocked(renderTailoring).mockRejectedValue(new Error("Document text extends outside the printable page."));
   await executeTailoring(run);
-  expect(await row(run.id)).toMatchObject({status:"FAILED",stage:"Verification failed",generation:initialGeneration+2});
-  expect(renderTailoring).toHaveBeenCalledTimes(3);
+  expect(await row(run.id)).toMatchObject({status:"FAILED",stage:"Verification failed",generation:initialGeneration+3});
+  expect(renderTailoring).toHaveBeenCalledTimes(4);
   expect(reviewResume).not.toHaveBeenCalled();
   expect(await revisions(run.id)).toHaveLength(0);
   expect((await loadQueue()).rows[0].documents).toEqual([]);

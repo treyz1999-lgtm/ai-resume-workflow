@@ -132,13 +132,24 @@ export async function executeTailoring(run: TailoringSelection) {
     let assessed = await assessDraft();
     // Planner owns semantic corrections; editor applies them; independent reviewer
     // rechecks. Each revision is retained, and the three worker contexts continue.
-    const previousCorrections=Array.isArray(run.history)?run.history.filter(h=>h&&typeof h==='object'&&'v6AutoCorrection' in h&&h.v6AutoCorrection===true&&'frozen' in h&&JSON.stringify(h.frozen)===JSON.stringify(run.frozen)).length:0;
-    for (let correction=previousCorrections; input.options.mode === "faang" && !assessed.verified && correction<2; correction++) {
+    const remaining={fit:3,editorial:2};
+    for(const item of Array.isArray(run.history)?run.history:[]){
+      if(!item || typeof item!=="object" || Array.isArray(item) || item.v6AutoCorrection!==true ||
+        JSON.stringify(item.frozen)!==JSON.stringify(run.frozen)) continue;
+      // Older runs stored the renderer failure inside the assessment.
+      const report=item.report as {report?:{fitFailure?:string}}|null;
+      const kind=item.correctionKind==="fit" || (!item.correctionKind && report?.report?.fitFailure) ? "fit" : "editorial";
+      remaining[kind]--;
+    }
+    while(input.options.mode==="faang" && !assessed.verified){
+      const correctionKind=fitFailure?"fit":"editorial";
+      if(remaining[correctionKind]<=0)break;
+      remaining[correctionKind]--;
       const nextGeneration=run.generation+1;
       const rendered=documents.find(doc=>doc.kind==="resume");
       const renderFeedback=rendered?{text:rendered.text,verification:rendered.verification}:fitFailure?{text:"",verification:{fitFailure:fitFailure.problems.join(" ")}}:undefined;
-      const history=[...(Array.isArray(run.history)?run.history:[]),{generation:run.generation,kbSnapshotId:run.kbSnapshotId,frozen:run.frozen,plan,content,report:assessed,reason:assessed.problems.join(" "),v6AutoCorrection:true,...(renderFeedback?{renderFeedback}:{})}];
-      await save({history:asJson(history),generation:nextGeneration,content:Prisma.DbNull,stage:"Planner resolving fit and review findings"});
+      const history=[...(Array.isArray(run.history)?run.history:[]),{generation:run.generation,kbSnapshotId:run.kbSnapshotId,frozen:run.frozen,plan,content,report:assessed,reason:assessed.problems.join(" "),v6AutoCorrection:true,correctionKind,...(renderFeedback?{renderFeedback}:{})}];
+      await save({history:asJson(history),generation:nextGeneration,content:Prisma.DbNull,stage:correctionKind==="fit"?"Planner correcting page fit":"Planner resolving review findings"});
       run.history=asJson(history) as typeof run.history;
       run.generation=nextGeneration;
       input.revisionFeedback=assessed.problems.join("\n"); input.priorContent=content;
