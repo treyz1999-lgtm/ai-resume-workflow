@@ -1,7 +1,7 @@
 /** Shared M1 contracts. Never include tokens or API keys in persisted task context. */
 export type ExecutionStatus = "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELLED" | "BLOCKED" | "INTERRUPTED" | "FAILED";
 export type ExecutionProgress = { type: "stage" | "delta" | "checkpoint"; message?: string; threadId?: string; turnId?: string };
-export type TaskContext = { id: string; prompt: string; model?: string; threadId?: string; outputSchema?: Record<string, unknown> };
+export type TaskContext = { id: string; prompt: string; model?: string; effort?: string; runKey?: string; threadId?: string; outputSchema?: Record<string, unknown> };
 export type ExecutionResult = { text: string; structured?: unknown; threadId?: string; turnId?: string; tokenConsumption?: import("../tailoring/metrics").TokenConsumption | null };
 export type ExecutionCapabilities = { structured: boolean; streaming: boolean; cancellation: boolean; resume: boolean };
 export interface ExecutionAdapter {
@@ -10,7 +10,7 @@ export interface ExecutionAdapter {
 }
 export type ConnectionView = {
   connected: boolean; authType: string | null; plan: string | null;
-  models: { id: string; name: string; isDefault?: boolean }[];
+  models: { id: string; name: string; isDefault?: boolean; efforts?: string[]; defaultEffort?: string }[];
   limits: { name: string; usedPercent: number; windowMinutes: number; resetsAt: number | null }[];
   error?: string;
 };

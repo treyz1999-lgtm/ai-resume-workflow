@@ -4,8 +4,13 @@ const text = z.string().max(2000);
 const nullableText = text.nullable();
 export const postingStateSchema = z.enum(["NEW", "SAVED", "DISMISSED"]);
 export type PostingState = z.infer<typeof postingStateSchema>;
+const modelChoice=z.object({model:z.string().trim().max(160),effort:z.string().regex(/^[a-z0-9_-]{1,32}$/).optional()}).strict();
 export const discoveryConfigSchema = z.object({
   paused: z.boolean().default(false),
+  effort:modelChoice.shape.effort,
+  tailoring:modelChoice.optional(),
+  bookkeeper:modelChoice.optional(),
+  autoQueueMinimum:z.number().int().min(0).max(100).optional(),
   enabled: z.boolean(), intervalMinutes: z.number().int().min(1).max(60),
   timeZone: z.string().max(100).refine(value => { try { new Intl.DateTimeFormat("en", { timeZone: value }); return true; } catch { return false; } }, "Use an IANA timezone."),
   days: z.array(z.number().int().min(0).max(6)).max(7),
@@ -30,7 +35,9 @@ export const discoveryInputSchema = z.object({
   postingEvidence: postingEvidenceSchema,
 }).strict();
 export type DiscoveryInput = z.infer<typeof discoveryInputSchema>;
-export const intakeSchema = z.object({ url: z.string().max(4000), jd: z.string().max(500_000), company: text, role: text }).strict()
+const referenceUrl=z.string().trim().transform(url=>url && !/^[a-z][a-z\d+.-]*:/i.test(url) ? "https://"+url : url)
+  .pipe(z.string().max(4000).refine(url=>!url || (/^https?:\/\//i.test(url) && URL.canParse(url)), "Enter a valid public posting URL."));
+export const intakeSchema = z.object({ url: referenceUrl, jd: z.string().max(500_000), company: text, role: text }).strict()
   .refine(value => value.jd.trim().length > 0 || /^https?:\/\//i.test(value.url), "Paste a job description or public posting URL.");
 export type IntakeInput = z.infer<typeof intakeSchema>;
 
@@ -50,10 +57,11 @@ export const discoveryAnalysisSchema = z.object({
 export type DiscoveryAnalysis = z.infer<typeof discoveryAnalysisSchema>;
 export type CoverageReport = { method: "v5-evidence@1"; score: number | null; keywordCoverage: number | null; strengths: string[]; gaps: string[]; requirements: DiscoveryAnalysis["requirements"]; keywords: DiscoveryAnalysis["keywords"] };
 export type SourceResult = { source: string; found: number; error: string | null };
-export type DiscoveryPostingView = { id: string; source: string; url: string; company: string; role: string; jd: string; complete: boolean; postingEvidence: PostingEvidence; postedAt: string | null; firstSeenAt: string; lastSeenAt: string; sightings: number; extracted: DiscoveryAnalysis["extracted"] | null; coverage: CoverageReport | null; kbSnapshotId: string | null; state: PostingState; analysisError: string | null; selected: boolean };
+export type DiscoveryPostingView = { id: string; source: string; url: string; company: string; role: string; jd: string; complete: boolean; postingEvidence: PostingEvidence; postedAt: string | null; firstSeenAt: string; lastSeenAt: string; sightings: number; extracted: DiscoveryAnalysis["extracted"] | null; coverage: CoverageReport | null; kbSnapshotId: string | null; state: PostingState; analysisError: string | null; analysisState?:string; selected: boolean };
 export type DiscoveryView = {
+  hold?:import("../execution/status").Hold|null;
   config: DiscoveryConfig; configured: boolean; sessionUntil: string | null; nextTickAt: string | null;
-  scans: { id: string; manualInput?: boolean; status: string; stage: string | null; sourceResults: SourceResult[]; error: string | null; createdAt: string; finishedAt: string | null }[];
+  scans: { label?:string; retryAt?:string|null; id: string; manualInput?: boolean; status: string; stage: string | null; sourceResults: SourceResult[]; error: string | null; createdAt: string; finishedAt: string | null }[];
   postings: DiscoveryPostingView[];
-  selections: { id: string; postingId: string; company: string; role: string; createdAt: string }[];
+  selections: { admissionReason?:string|null; id: string; postingId: string; company: string; role: string; createdAt: string }[];
 };

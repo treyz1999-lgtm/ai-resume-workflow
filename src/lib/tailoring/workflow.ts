@@ -1,5 +1,7 @@
 import "server-only";
-import { createHash,randomUUID } from "node:crypto";
+import {resolvers} from "./conflict-resolution";
+import {checkpointedCall,receiptId,pendingQuestion} from "./journal";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { getAiProvider } from "../ai";
 import type { FrozenInput, RenderedDocument, ReviewResult, SelectionPlan, TailoredContent } from "./contracts";
@@ -20,9 +22,13 @@ import {QUALITY_WEIGHTS} from "./quality-rubric";
 import { normalizePdfTypography, removePdfLineHyphenation } from "./pdf-text";
 
 async function execute(task: Task|PacketTask, input: FrozenInput, data: unknown, signal: AbortSignal, record?: MetricRecorder, executionId?:string):Promise<unknown> {
+  signal.throwIfAborted();
+  return checkpointedCall(input,task,data,async()=>{
   const start = Date.now();
   let tokens: ReturnType<typeof tokenConsumption> = null;
   let outcome: "completed" | "failed" = "failed";
+  const clarification=task==="clarify" || task==="clarify-review";
+  const {model,effort}=clarification && input.bookkeeper ? input.bookkeeper : input;
   let agent: TaskMetricAgent | undefined;
   try {
   signal.throwIfAborted();
@@ -41,7 +47,7 @@ async function execute(task: Task|PacketTask, input: FrozenInput, data: unknown,
   const sourceKey = createHash("sha256").update(JSON.stringify(packetTask?
     {policy:input.packetPolicy,exportDigest:input.packetEvidence!.exportDigest,jd:input.jd,options:input.options}:
     {kb:input.kb,jd:input.jd,faang:input.faang,options:input.options,educationLayout:input.educationLayout})).digest("hex");
-  const lineage=createHash("sha256").update(sourceKey+":"+input.model).digest("hex").slice(0,24);
+  const lineage=createHash("sha256").update(sourceKey+":"+model+(effort?":"+effort:"")+(input.modelRevision??"")).digest("hex").slice(0,24);
   const payload = mode === "faang" ? { ...(data as Record<string, unknown>), ...(input.educationLayout ? {educationLayout:input.educationLayout} : {}), _runtime: { runKey: input.runtimeRunId+"_"+lineage, role, sourceKey } } : data;
   if(!packetTask)inputInventory(input);
   if(input.provider==="configured"){
@@ -55,7 +61,7 @@ async function execute(task: Task|PacketTask, input: FrozenInput, data: unknown,
   const response=await fetch((process.env.WORKER_URL??"http://worker:4310").replace(/\/$/,"")+"/tailoring/ai/"+task,{
     method:"POST",redirect:"error",headers:{"content-type":"application/json","x-worker-token":token},
     body:JSON.stringify({data:packetTask?{...payload as object,policy:packetPolicy?.version,guidanceDigest:packetPolicy?.guidanceDigest}:payload,
-      model:input.model,mode:packetTask?"faang-packets":mode,...(executionId?{executionId}:{})}),signal:AbortSignal.any([signal,AbortSignal.timeout(240000)])});
+      model,effort,runKey:input.runtimeRunId ? (clarification?"clarification:":"tailoring:")+input.runtimeRunId+":"+(input.modelRevision??input.preparedAt) : undefined,mode:packetTask?"faang-packets":mode,...(executionId?{executionId}:{})}),signal:AbortSignal.any([signal,AbortSignal.timeout(240000)])});
   const agentHeader = response.headers.get("x-tailoring-agent-thread");
   if (agentHeader) agent = JSON.parse(agentHeader) as TaskMetricAgent;
   const reader=response.body?.getReader();
@@ -68,13 +74,14 @@ async function execute(task: Task|PacketTask, input: FrozenInput, data: unknown,
   } finally {reader.releaseLock();}
   const result=JSON.parse(Buffer.concat(chunks).toString("utf8"));
   if(!response.ok) {
-    const messages:Record<string,string>={auth:"Reconnect ChatGPT in Connections and retry this preparation.",quota:"The Codex usage limit was reached. Retry this preparation after reset.",context:"The tailoring request exceeded the model context capacity. Evidence was not truncated; reduce duplicated request context before retrying.",cancelled:"Tailoring was cancelled.","invalid-result":"Codex returned an invalid structured tailoring result."};
-    throw new Error(messages[result.code]??"Codex could not complete this tailoring stage. Retry after checking Connections.");
+    const messages:Record<string,string>={"model-unavailable":"The frozen model or effort is unavailable. Check workflow models before starting a new run.",auth:"Reconnect ChatGPT in Connections and retry this preparation.",quota:"The Codex usage limit was reached. Retry this preparation after reset.",context:"The tailoring request exceeded the model context capacity. Evidence was not truncated; reduce duplicated request context before retrying.",cancelled:"Tailoring was cancelled.","invalid-result":"Codex returned an invalid structured tailoring result."};
+    throw Object.assign(new Error(messages[result.code]??"Codex could not complete this tailoring stage. Retry after checking Connections."),{code:result.code});
   }
   const parsed = (packetTask?packetSchemaFor(packetTask,packetPolicy?.guidanceDigest):schemaFor(task as Task,mode)).parse(result); outcome = "completed"; return parsed;
   } finally {
-    await record?.({task, startedAt: new Date(start).toISOString(), elapsedMs: Date.now()-start, provider: input.provider, model: input.model, outcome, tokens, ...(agent ? { agent } : {})});
+    await record?.({task, startedAt: new Date(start).toISOString(), elapsedMs: Date.now()-start, provider: input.provider, model, outcome, tokens, ...(agent ? { agent } : {})});
   }
+  },executionId);
 }
 type TaskMetricAgent = { role: string; threadId: string; turnId?: string; resumed: boolean };
 
@@ -94,6 +101,7 @@ export async function clarifyPacketPlan(input:FrozenInput,initial:SelectionPlan,
       await checkpoint(plan);
       continue;
     }
+    await pendingQuestion(input,question);
     const packet=frozen.packets.find(item=>item.entry.id===question.entryId);
     const lookup=await resolvePacketEvidence(frozen.bundleId,question.entryId,question.factIds);
     if(!packet||lookup.packetDigest!==packet.packetDigest)throw Error("Bookkeeper lookup returned a different frozen packet.");
@@ -104,14 +112,14 @@ export async function clarifyPacketPlan(input:FrozenInput,initial:SelectionPlan,
       return {sourceId:original.id,text:original.text.slice(Math.max(0,start-500),start+evidence.quote.length+500)};
     });
     const request={question:question.question,facts:lookup.facts,passages};
-    const answerExecutionId=randomUUID();
+    const answerExecutionId=receiptId(input,"clarify",request);
     const answer=bookkeeperAnswerSchema.parse(await execute("clarify",input,request,signal,record,answerExecutionId));
     if(answer.outcome==="answered"){
       if(!answer.citations.length||answer.citations.some(citation=>
         !passages.some(passage=>passage.sourceId===citation.sourceId&&passage.text.includes(citation.quote)))) {
         throw Error("Bookkeeper answer cites unsupported source text.");
       }
-      const reviewExecutionId=randomUUID();
+      const reviewExecutionId=receiptId(input,"clarify-review",{...request,answer});
       const review=bookkeeperReviewSchema.parse(await execute("clarify-review",input,{...request,answer},signal,record,reviewExecutionId));
       if(review.supported&&!review.problems.length){
         await saveValidatedBookkeeperAnswer({...question,bundleId:frozen.bundleId,packetDigest:packet.packetDigest,answer:answer.answer},
@@ -121,6 +129,11 @@ export async function clarifyPacketPlan(input:FrozenInput,initial:SelectionPlan,
         plan.packetClarifications.push({...question,answer:"Independent review did not substantiate the requested answer.",
           outcome:"unavailable",reused:false});
       }
+    }else if(answer.outcome==="conflict"){
+      const resolve=resolvers.get(input);
+      if(!resolve)throw Error("Bookkeeper evidence conflict requires human review.");
+      await resolve(question,answer.answer);
+      plan.packetClarifications.push({...question,answer:"Omit the disputed detail and use only independently supported facts.",outcome:"conflict",reused:false});
     }else {
       plan.packetClarifications.push({...question,answer:"The Bookkeeper could not verify an answer in the frozen passages.",
         outcome:answer.outcome,reused:false});
@@ -171,9 +184,10 @@ export async function reviewRenderedSpace(input:FrozenInput,plan:SelectionPlan,c
   return result;
 }
 export async function planProjects(input:FrozenInput,signal:AbortSignal,record?: MetricRecorder):Promise<SelectionPlan>{
+  const posting=input.source?{posting:{url:input.url,source:input.source,role:input.role,company:input.company}}:{};
   if(input.packetEvidence){
     const packetPlan=checkPacketPlan(input.packetEvidence,input.jd,await execute("plan",input,{
-      jd:input.jd,evidence:packetPromptEvidence(input.packetEvidence),
+      ...posting,jd:input.jd,evidence:packetPromptEvidence(input.packetEvidence),
     },signal,record));
     return {reviewed:packetPlan.reviewed.map(item=>({id:item.entryId,reason:item.reason})),
       selected:packetPlan.shortlist,rationale:packetPlan.narrative,packetPlan};
@@ -181,7 +195,7 @@ export async function planProjects(input:FrozenInput,signal:AbortSignal,record?:
   const {eligible}=inputInventory(input);
   if(eligible.length<5)throw new Error("Preparation needs five projects with validated evidence, names and public project links. Found "+eligible.length+".");
   // No theme or track is supplied before the plan is frozen.
-  return checkPlan(input,await execute("plan",input,{kb:input.kb,jd:input.jd,eligible,...(input.options.mode === "faang" ? {faang:input.faang} : {})},signal,record));
+  return checkPlan(input,await execute("plan",input,{...posting,kb:input.kb,jd:input.jd,eligible,...(input.options.mode === "faang" ? {faang:input.faang} : {})},signal,record));
 }
 export async function editResume(input:FrozenInput,plan:SelectionPlan,signal:AbortSignal,record?: MetricRecorder):Promise<TailoredContent>{
   if(input.packetEvidence){

@@ -1,5 +1,6 @@
 "use client";
 
+import {WorkflowModels} from "./workflow-models";
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
 import { Button } from "@/components/ui/button";
@@ -21,6 +22,8 @@ export function DiscoveryConfiguration({ initial, configured, busy, run }: {
   run: (operation: () => Promise<ActionResult<null>>, message: string) => void;
 }) {
   const [config, setConfig] = useState(initial);
+  const [automatic,setAutomatic]=useState(initial.autoQueueMinimum!==undefined);
+  const [minimum,setMinimum]=useState(initial.autoQueueMinimum?.toString()??"");
   const [zoneEdited, setZoneEdited] = useState(configured);
   const [error, setError] = useState("");
   const systemZone = useSyncExternalStore(subscribe, browserZone, serverZone);
@@ -31,7 +34,8 @@ export function DiscoveryConfiguration({ initial, configured, busy, run }: {
     <p className="text-sm text-muted">Set role titles, locations and other preferences in your <Link href="/knowledge" className="underline">knowledge base</Link>. Similar titles can match. Searches only run while the application is running.</p>
     <form className="flex flex-col gap-5" onSubmit={event => {
       event.preventDefault();
-      const parsed = discoveryConfigSchema.safeParse({ ...config, timeZone });
+      if(automatic && !minimum.trim()){setError("Enter a minimum coverage percentage to enable auto-queue.");return;}
+      const parsed = discoveryConfigSchema.safeParse({ ...config, timeZone,autoQueueMinimum:automatic?Number(minimum):undefined });
       if (!parsed.success) { setError(parsed.error.issues[0]?.message ?? "Check the discovery settings."); return; }
       run(() => saveConfig(parsed.data), "Discovery settings saved.");
     }}>
@@ -51,9 +55,16 @@ export function DiscoveryConfiguration({ initial, configured, busy, run }: {
         <Select label="Discovery model connection" value={config.provider} onChange={event => change({ provider: event.target.value as DiscoveryConfig["provider"] })}>
           <option value="codex">Codex · ChatGPT subscription</option><option value="configured">Configured API or local provider</option>
         </Select>
-        <Input label="Codex model override" value={config.model} onChange={event => change({ model: event.target.value })} maxLength={160} disabled={config.provider !== "codex"} hint="Leave blank to use the Codex default." />
+
       </div>
+      <WorkflowModels config={config} change={change}/>
       <p className="text-sm text-muted">Manage sign-in and models in <Link className="underline" href="/settings?section=connections">Connections</Link> and <Link className="underline" href="/settings?section=ai">AI provider settings</Link>. The selected connection is used without automatic fallback.</p>
+      <fieldset className="flex flex-col gap-3 border-t border-line pt-4">
+        <legend className="font-medium">Automatic tailoring</legend>
+        <label className="flex items-center gap-2"><input type="checkbox" checked={automatic} onChange={event=>setAutomatic(event.target.checked)} />Auto-queue new eligible postings</label>
+        {automatic && <Input label="Minimum KB evidence coverage (%)" type="number" min={0} max={100} step={1} required value={minimum} onChange={event=>setMinimum(event.target.value)} />}
+        <p className="text-sm text-muted">Uses preliminary KB evidence coverage from Discovery. Keyword coverage and resume grades are separate. A 0% minimum includes complete unscored postings. Applies to new results only. You have at least 30 seconds to remove each automatic selection before work begins.</p>
+      </fieldset>
       {error && <p role="alert" className="text-danger">{error}</p>}
       <div><Button type="submit" disabled={busy}>Save discovery settings</Button></div>
     </form>

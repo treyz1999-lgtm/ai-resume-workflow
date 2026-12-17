@@ -39,7 +39,7 @@ export function ConnectionsSection() {
     setRuns(nextRuns);
     setPollError(null);
     if (nextConnection.connected) setLogin(null);
-    setModel((current) => nextConnection.models.some((item) => item.id === current) ? current : (nextConnection.models.find((item) => item.isDefault)?.id ?? nextConnection.models[0]?.id ?? ""));
+    setModel((current) => current || (nextConnection.models.find((item) => item.isDefault)?.id ?? nextConnection.models[0]?.id ?? ""));
   }, []);
   const fast = Boolean(login) || runs.some(active);
   useEffect(() => {
@@ -86,11 +86,12 @@ export function ConnectionsSection() {
         </div>}
         {connection?.connected && <>
           <Select label="Codex model" value={model} onChange={(event) => setModel(event.target.value)} disabled={Boolean(busy) || !connection.models.length}>
+            {model && !connection.models.some(item=>item.id===model) && <option value={model}>{model} (unavailable)</option>}
             {!connection.models.length && <option value="">No models available</option>}
             {connection.models.map((item) => <option key={item.id} value={item.id}>{item.name}{item.isDefault ? " (default)" : ""}</option>)}
           </Select>
           <p className="text-sm text-muted">A successful test confirms access to the selected model. It uses a small amount of your plan allowance.</p>
-          <Button className="self-start" disabled={Boolean(busy) || !model || runs.some(active)} onClick={() => void act("test", async () => updateRun(await request<RunView>("runs", { model })))}>Run connection test</Button>
+          <Button className="self-start" disabled={Boolean(busy) || !model || !connection.models.some(item=>item.id===model) || runs.some(active)} onClick={() => void act("test", async () => updateRun(await request<RunView>("runs", { model })))}>Run connection test</Button>
         </>}
         <h4 className="font-medium">Usage limits</h4>
         {connection?.limits.length ? <ul className="space-y-3">{connection.limits.map((limit, index) => <li key={`${limit.name}-${index}`}>

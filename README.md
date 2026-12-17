@@ -2,14 +2,16 @@
 
 A local, single-user Docker application for evidence-backed resume preparation and application tracking, forked from [Dossier](https://github.com/AienTech/dossier).
 
-Profile, work history and projects form your knowledge base. Discover roles or paste a job description, explicitly queue a preparation, review its locally rendered documents, and record the exact version you submitted. Discovery never submits applications or starts tailoring on its own.
+Profile, work history and projects form your knowledge base. Discover roles or paste a job description, queue a preparation manually or by an optional coverage threshold, review its locally rendered documents, and record the exact version you submitted. The app never submits applications automatically.
 
-**Status:** V2 is approved for release as `workflow-v2.0.0`. See [V2 verification](docs/V2_M5_REVIEW.md) and [rollout and rollback](docs/RELEASE.md).
+See [V2.1 release review](docs/V2_1_M7_REVIEW.md) and [upgrade and rollback instructions](docs/RELEASE.md).
 
 ## What it includes
 
 - Profile-derived, immutable KB snapshots; project evidence and architecture notes; reference-resume library.
 - Scheduled discovery and pasted URL/JD intake, repost-aware occurrences, requirement coverage and explicit single/bulk queue selection.
+- Optional auto-queue for new eligible postings. A 0% minimum includes complete unscored descriptions. Their coverage still displays as unavailable.
+- Separate Codex model and reasoning settings for Discovery, Tailoring and Bookkeeper. Shared quota checks hold new calls at 10% remaining or less and recheck every 15 minutes.
 - Sequential V5 planner/editor/reviewer preparation with full KB/JD context, five frozen candidate projects, SWE/Data LaTeX presets and twelve optional HTML themes.
 - Local PDF compilation, evidence and layout checks, optional cover letters, document review, revisions and source downloads.
 - Board/table/dashboard tracking, notes, CSV import/export and exact submitted-version scoring.

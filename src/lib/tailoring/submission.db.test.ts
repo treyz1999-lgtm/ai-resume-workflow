@@ -21,6 +21,15 @@ async function attempt(occurrenceKey: string) {
   return { run, resume, letter, base };
 }
 
+it("keeps the selected source, URL and metadata after Discovery changes the posting",async()=>{
+  const {run,resume}=await attempt("frozen-source");
+  const frozen={jd:"Original",role:"Engineer",company:"Example",url:"https://example.org/first",source:"WEB",extracted:null};
+  await db.tailoringSelection.update({where:{id:run.id},data:{frozen}});
+  await db.discoveryPosting.update({where:{id:run.postingId},data:{url:"https://example.org/later",source:"TEXT"}});
+  const id=await markTailoringSubmitted(run.id,resume.id,null,"2026-12-16");
+  expect(await db.application.findUniqueOrThrow({where:{id}})).toMatchObject({postingText:"Original",postingUrl:frozen.url,location:"",trackerCsv:{job_source:"WEB"}});
+});
+
 it("records concurrent confirmations once and freezes the selected PDF score across later edits", async () => {
   const { run, resume, letter, base } = await attempt("original");
   const submit = () => markTailoringSubmitted(run.id, resume.id, letter.id, "2026-11-01");

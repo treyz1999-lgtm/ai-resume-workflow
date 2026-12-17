@@ -1,3 +1,4 @@
+import { selectionFields } from "./models";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { discoveryPreferencesSchema } from "../src/lib/knowledge-contracts";
@@ -15,12 +16,12 @@ export async function handleWebSearch(request: IncomingMessage, response: Server
     if (size > 128_000) throw new Error("invalid-request");
     chunks.push(chunk);
   }
-  const input = z.object({ preferences: discoveryPreferencesSchema, model: z.string().max(160) }).strict().parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+  const input = z.object({ ...selectionFields, preferences: discoveryPreferencesSchema, model: z.string().max(160) }).strict().parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
   const controller = new AbortController();
   const abort = () => { if (!response.writableEnded) controller.abort(); };
   response.on("close", abort);
   try {
-    const result = await adapter.execute({ id: "web-discovery", prompt: webSearchPrompt(input.preferences), model: input.model || undefined,
+    const result = await adapter.execute({ id: "web-discovery", effort:input.effort,runKey:input.runKey, prompt: webSearchPrompt(input.preferences), model: input.model || undefined,
       outputSchema: z.toJSONSchema(webSearchResultSchema) }, controller.signal, () => {});
     response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     response.end(JSON.stringify(webSearchResultSchema.parse(result.structured)));

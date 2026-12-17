@@ -18,11 +18,56 @@ function posting(id = "role-1", patch: Partial<DiscoveryPostingView> = {}): Disc
 function view(patch: Partial<DiscoveryView> = {}): DiscoveryView { return { config: { ...DEFAULT_DISCOVERY_CONFIG, timeZone: "America/Phoenix" }, configured: true, sessionUntil: null, nextTickAt: null, scans: [], postings: [], selections: [], ...patch }; }
 beforeEach(() => { for (const fn of Object.values(mocks)) fn.mockReset().mockResolvedValue({ ok: true, data: null }); });
 
+it("distinguishes a measured zero from a plain-text fallback",()=>{
+  const measured=posting("zero",{coverage:{...posting().coverage!,score:0},analysisState:"ANALYZED"});
+  const unscored=posting("none",{coverage:null,extracted:null,analysisState:"FALLBACK"});
+  render(<DiscoveryScreen view={view({postings:[measured,unscored]})}/>);
+  expect(screen.getByText("0%")).toBeVisible();
+  expect(screen.getByText("Coverage unavailable")).toBeVisible();
+});
+it.each(["FALLBACK","HELD"])("allows complete plain text in %s without showing an artificial score",async analysisState=>{
+  const plain=posting("raw",{role:"",company:"",coverage:null,extracted:null,analysisState});
+  render(<DiscoveryScreen view={view({postings:[plain]})}/>);
+  expect(screen.getByText("Coverage unavailable")).toBeInTheDocument();
+  expect(screen.getByText(plain.jd)).toBeVisible();
+  expect(screen.queryByText("0%")).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button",{name:"Select for tailoring"}));
+  expect(mocks.selectPostings).toHaveBeenCalledWith({ids:["raw"]});
+});
+it("saves independent model choices and retains unavailable choices after refresh",async()=>{
+  const models=["a","b","c"].map(id=>({id,name:"Model "+id,efforts:["low","high"],defaultEffort:"low",isDefault:id==="a"}));
+  const mock=vi.fn().mockResolvedValueOnce(Response.json({connected:true,models}))
+    .mockResolvedValueOnce(Response.json({connected:true,models:models.slice(0,2)}));
+  vi.stubGlobal("fetch",mock);
+  try{
+    render(<DiscoveryScreen view={view()}/>);
+    await screen.findByRole("button",{name:"Refresh models"});
+    for(const [name,id,effort] of [["Discovery","a","low"],["Tailoring","b","high"],["Bookkeeper","c","low"]]){
+      await userEvent.selectOptions(screen.getByLabelText(name+" model"),id);
+      await userEvent.selectOptions(screen.getByLabelText(name+" reasoning effort"),effort);
+    }
+    await userEvent.click(screen.getByRole("button",{name:"Save discovery settings"}));
+    expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({model:"a",effort:"low",tailoring:{model:"b",effort:"high"},bookkeeper:{model:"c",effort:"low"}}));
+    await userEvent.click(screen.getByRole("button",{name:"Refresh models"}));
+    expect(await screen.findByText(/Bookkeeper selection unavailable/)).toBeVisible();
+    expect(screen.getByLabelText("Bookkeeper model")).toHaveValue("c");
+  }finally{vi.unstubAllGlobals();}
+});
+it("requires a chosen threshold and saves zero as enabled",async()=>{
+  render(<DiscoveryScreen view={view()}/>);
+  await userEvent.click(screen.getByLabelText("Auto-queue new eligible postings"));
+  const input=screen.getByLabelText("Minimum KB evidence coverage (%)");
+  expect(input).toBeRequired();
+  fireEvent.change(input,{target:{value:"0"}});
+  await userEvent.click(screen.getByRole("button",{name:"Save discovery settings"}));
+  expect(mocks.saveConfig).toHaveBeenCalledWith(expect.objectContaining({autoQueueMinimum:0}));
+});
+
 it("starts no discovery or tailoring work on mount", () => {
   render(<DiscoveryScreen view={view()} />);
   expect(screen.getByLabelText("Enable weekly schedule")).not.toBeChecked();
   expect(screen.getByLabelText(/Scan interval/)).toHaveValue("10");
-  expect(screen.getByText(/Discovery never starts tailoring automatically/)).toBeInTheDocument();
+  expect(screen.getByText(/Auto-queue is off/)).toBeInTheDocument();
   expect(mocks.scanNow).not.toHaveBeenCalled(); expect(mocks.selectPostings).not.toHaveBeenCalled(); expect(mocks.saveConfig).not.toHaveBeenCalled();
 });
 

@@ -11,6 +11,15 @@ const row = (id: string, status: QueueView["rows"][number]["status"], position =
   ({ id, role: id, company: "Fixture", status, position, stage: "Reviewing", error: null, score: null, documents: [] });
 beforeEach(() => { for (const fn of Object.values(mocks)) fn.mockReset().mockResolvedValue({ ok: true, data: null }); });
 
+it("shows both the account hold and the independent manual pause",()=>{
+  render(<TailoringScreen view={{paused:true,hold:{reason:"reserve",remaining:10,resetAt:1700000000000,nextCheck:1699990000000},
+    rows:[{...row("Fixture","QUEUED"),label:"Manually paused"}]}}/>);
+  const banner=screen.getByLabelText("Codex subscription status");
+  expect(banner).toHaveTextContent("10% remaining");
+  expect(banner).toHaveTextContent("Estimated reset");
+  expect(banner).toHaveTextContent("Next check");
+  expect(screen.getByText("Manually paused")).toBeVisible();
+});
 it("orders waiting items and offers removal and one-position moves", async () => {
   render(<TailoringScreen view={{ paused: true, rows: [row("Alpha", "QUEUED", 2), row("Beta", "QUEUED", 1)] }} />);
   expect(screen.getByRole("button", { name: "Move Beta · Fixture up" })).toBeDisabled();

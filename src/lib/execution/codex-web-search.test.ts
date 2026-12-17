@@ -12,6 +12,7 @@ class SearchRpc implements RpcClient {
   async request<T>(method: string, params?: unknown): Promise<T> {
     this.calls.push({ method, params });
     if (method === "account/read") return { account: { type: "chatgpt" } } as T;
+    if (method === "account/rateLimits/read") return { rateLimits: { primary: { usedPercent: 10 } } } as T;
     if (method === "thread/start") return { thread: { id: "search-thread" } } as T;
     if (method === "turn/start") {
       if (this.evidence === "event" || this.evidence === "wrong-thread") {

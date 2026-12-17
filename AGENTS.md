@@ -1,5 +1,9 @@
 # AI Resume Workflow contributor instructions
 
+## V2.1 review
+
+M1 through M6 are approved. Follow docs/V2_1_PLAN.md for the local M7 release review. Publishing requires separate authorization. Preserve the writing guides and the distinction between queue admission and submitting a job application.
+
 ## V2 planning context
 
 V2 packet-backed tailoring is implemented on `codex/v2-prepared-evidence-packets`. M4 and the V2 release are approved. See the [packet tailoring guide](docs/V2_M4_REVIEW.md), and [M5 release evidence](docs/V2_M5_REVIEW.md). V2 is the app release and V6 remains a tailoring mode. Preserve inherited uncommitted V6 work and follow the milestone approval and ownership rules below.
@@ -24,7 +28,7 @@ Use isolated worktrees and the [agent ownership contract](docs/AGENT_OWNERSHIP.m
 ## Execution and verification
 
 - Local-only, single-user Docker installation; do not deploy or add hosted accounts/billing.
-- Discovery and tailoring are separate. Discovery never auto-enqueues tailoring; only one application is tailored at a time.
+- Discovery and tailoring are separate. Discovery queues eligible new results automatically only when the user enables a minimum score. Only one application is tailored at a time.
 - Preserve V5 evidence, exact-five selection, source protection, and document verification. Provider choice does not waive output checks.
 - Never silently substitute API billing for subscription-authenticated Codex or silently drop evidence to fit model context.
 - Compilation uses a current working copy and disables shell escape. Do not mark unverified artifacts ready.

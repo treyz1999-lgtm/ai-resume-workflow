@@ -37,6 +37,11 @@ it("only forwards allowlisted operations and rejects traversal and arbitrary inp
   expect((await invoke("login", "POST", "{}", { "content-length": "5000" })).status).toBe(413);
   expect(fetchMock).not.toHaveBeenCalled();
 });
+it("retains supported workflow reasoning options across the worker proxy",async()=>{
+  const model={id:"fixture",name:"Fixture",efforts:["low","high"],defaultEffort:"low"};
+  fetchMock.mockResolvedValueOnce(Response.json({...disconnected,connected:true,models:[{...model,privateKey:"omit"}]}));
+  expect((await (await invoke("connection")).json()).models).toEqual([model]);
+});
 it("sends the internal token only to the worker and strips unknown response properties", async () => {
   vi.stubEnv("WORKER_URL", "http://worker:4310/");
   fetchMock.mockResolvedValueOnce(Response.json({ ...disconnected, token: "must-not-leave-worker" }));

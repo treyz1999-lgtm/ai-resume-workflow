@@ -12,6 +12,7 @@ class FakeRpc implements RpcClient {
   disconnects = new Set<() => void>();
   calls: { method: string; params: Record<string, unknown> }[] = [];
   account: unknown = { type: "chatgpt", planType: "plus" };
+  limits: unknown = { rateLimits: { primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1234 } } };
   failure?: unknown;
   turn: (client: FakeRpc) => Promise<unknown> = async client => {
     queueMicrotask(() => { client.delta('{"status":"ok","message":"Aurora received"}'); client.complete("completed"); });
@@ -23,7 +24,7 @@ class FakeRpc implements RpcClient {
     switch (method) {
       case "account/read": return { account: this.account } as T;
       case "model/list": return { data: [{ id: "choice", model: "available-model", displayName: "Available model", isDefault: true }] } as T;
-      case "account/rateLimits/read": return { rateLimits: { primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1234 } } } as T;
+      case "account/rateLimits/read": return this.limits as T;
       case "account/login/start": return { type: "chatgptDeviceCode", loginId: "login-1", verificationUrl: "https://auth.openai.com/codex/device", userCode: "TEST-ONLY" } as T;
       case "thread/start": case "thread/resume": return { thread: { id: "thread-1" } } as T;
       case "turn/start": return await this.turn(this) as T;
@@ -49,6 +50,41 @@ afterEach(async () => { adapters.splice(0).forEach(adapter => adapter.close()); 
 const task = { id: "test-run", prompt: DIAGNOSTIC_PROMPT };
 
 describe("subscription adapter", () => {
+  it("reads every page and validates the effort before starting a turn",async()=>{
+    const {adapter,rpc}=await fixture();
+    const original=rpc.request.bind(rpc);
+    rpc.request=async<T,>(method:string,params:Record<string,unknown>={})=>{
+      if(method!=="model/list")return original<T>(method,params);
+      return (params.cursor?{data:[{id:"second",supportedReasoningEfforts:[{reasoningEffort:"high"}]}]}:
+        {nextCursor:"page2",data:[{id:"first",isDefault:true},{id:"hidden",hidden:true}]}) as T;
+    };
+    expect((await adapter.connection()).models.map(item=>item.id)).toEqual(["first","second"]);
+    const run=(model:string,effort:string)=>adapter.execute({...task,model,effort},new AbortController().signal,()=>{});
+    await expect(run("missing","high")).rejects.toMatchObject({code:"model-unavailable"});
+    await expect(run("second","low")).rejects.toMatchObject({code:"model-unavailable"});
+    expect(rpc.calls.some(c=>c.method==="thread/start")).toBe(false);
+    await run("second","high");
+    expect(rpc.calls.find(c=>c.method==="turn/start")?.params).toMatchObject({model:"second",effort:"high"});
+    rpc.turn=async()=>({turn:{id:"turn-1",status:"completed",model:"other"}});
+    await expect(run("second","high")).rejects.toMatchObject({code:"model-unavailable"});
+  });
+  it("checks every turn and shares a reserve hold with settings refreshes", async () => {
+    const { adapter, rpc } = await fixture();
+    const run = () => adapter.execute(task,new AbortController().signal,()=>{});
+    await run();
+    rpc.limits = {rateLimits:{primary:{usedPercent:90,windowDurationMins:300}}};
+    await expect(run()).rejects.toMatchObject({code:"quota"});
+    await expect(run()).rejects.toMatchObject({code:"quota"});
+    expect((await adapter.connection()).limits[0].usedPercent).toBe(90);
+    expect(rpc.calls.filter(c=>c.method==="account/rateLimits/read")).toHaveLength(2);
+    expect(rpc.calls.filter(c=>c.method==="turn/start")).toHaveLength(1);
+  });
+  it("retains a provider hold even with HTTP-like digits in the reset timestamp",async()=>{
+    const {adapter,rpc}=await fixture();
+    rpc.turn=async()=>({turn:{id:"turn-1",status:"failed",error:{message:"usage limit reached",resetsAt:1701401000}}});
+    for (let i=0;i<2;i++) await expect(adapter.execute(task,new AbortController().signal,()=>{})).rejects.toMatchObject({code:"quota"});
+    expect(rpc.calls.filter(c=>c.method==="turn/start")).toHaveLength(1);
+  });
   it("preserves already reported usage on invalid structured output", async () => {
     const { adapter, rpc } = await fixture();
     rpc.turn = async client => {
@@ -147,7 +183,7 @@ describe("subscription adapter", () => {
     release(); await run;
     expect(rpc.calls.some(call => call.method === "turn/start")).toBe(true);
   });
-  it.each([["quota exceeded", "quota"], ["401 expired token", "auth"], ["context window limit reached", "context"], ["context_length_exceeded", "context"], ["unknown provider detail with secret", "transport"]])("classifies %s without exposing provider details", async (message, code) => {
+  it.each([["quota exceeded", "quota"], ["401 expired token", "auth"], ["context window limit reached", "context"], ["context_length_exceeded", "context"], ["unknown provider detail with secret", "provider"],["socket disconnected","transport"]])("classifies %s without exposing provider details", async (message, code) => {
     const { adapter, rpc } = await fixture();
     rpc.turn = async client => { queueMicrotask(() => client.complete("failed", { message })); return { turn: { id: "turn-1", status: "inProgress" } }; };
     const error = await adapter.execute(task, new AbortController().signal, () => {}).catch(error => error);
@@ -157,7 +193,7 @@ describe("subscription adapter", () => {
     const { adapter, rpc } = await fixture();
     await expect(adapter.execute(task, new AbortController().signal, async event => {
       if (event.type === "checkpoint") throw new Error("storage unavailable");
-    })).rejects.toMatchObject({ code: "transport" });
+    })).rejects.toMatchObject({ code: "provider" });
     expect(rpc.calls.some(call => call.method === "turn/start")).toBe(false);
   });
   it.each([undefined, { id: "turn-1", status: "completed", items: {} }])("rejects malformed completed turns safely", async turn => {

@@ -33,6 +33,12 @@ describe("discovery source intake", () => {
     expect(dateEvidence("unknown").kind).toBe("unknown");
     expect(dateEvidence("2026-11-01").date).toBe("2026-11-01T00:00:00.000Z");
   });
+  it("accepts a manually supplied description after a failed scheme-less link and flags unreviewed pages",async()=>{
+    const input={url:"example.org/job",jd:"Full JD",company:"",role:""};
+    expect(await resolveIntake(input,signal())).toMatchObject({url:"https://example.org/job",jd:input.jd,complete:true});
+    mocks.fetchPosting.mockResolvedValueOnce({ok:true,url:"https://example.org/job",text:"Preview",source:"page"});
+    expect((await resolveIntake({...input,jd:""},signal())).complete).toBe(false);
+  });
   it("uses pasted complete JD without fetching its reference URL", async () => {
     const input = { jd: "Fictional JD\nPosted: 2026-11-01", url: "https://example.com/job", company: "Example", role: "Engineer" };
     expect(await resolveIntake(input, signal())).toMatchObject({ source: "TEXT", complete: true, jd: input.jd, postingEvidence: { kind: "absolute" } });

@@ -1,4 +1,5 @@
 import "server-only";
+import {postingLabel} from "./posting-label";
 import { Prisma } from "@/generated/prisma/client";
 import { ActionError } from "@/lib/action";
 import { scanLock } from "@/lib/discovery/store";
@@ -48,7 +49,7 @@ export async function queueRevision(id: string, generation: number, request: Rev
 export async function loadDocumentReview(id: string) {
   const run = await prisma.tailoringSelection.findUnique({ where: { id }, select: {
     id: true, generation: true, status: true, stage: true, error: true, content: true, plan: true, history: true, kbSnapshotId: true,
-    posting: { select: { company: true, role: true } }, submission: { select: { applicationId: true } },
+    selectedPosting:true, posting: { select: { company: true, role: true } }, submission: { select: { applicationId: true } },
     revisions: { orderBy: [{ generation: "desc" }, { kind: "desc" }], select: {
       id: true, generation: true, kind: true, format: true, verification: true, matchReport: true, evidence: true,
     } },
@@ -62,7 +63,7 @@ export async function loadDocumentReview(id: string) {
   const history = historyEntries(run.history);
   return {
     id, generation: run.generation, status: run.status, stage: run.stage, error: run.error,
-    applicationId: run.submission?.applicationId, ...run.posting, projectNames, plan,
+    applicationId: run.submission?.applicationId, ...postingLabel(run), projectNames, plan,
     composition: current?.compositionReason, claims: current?.evidence ?? [],
     history: history.map(h => ({ generation: h.generation, reason: h.reason, canRestore: !!h.content })),
     revisions: run.revisions.map(d => ({

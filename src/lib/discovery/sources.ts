@@ -1,4 +1,6 @@
 import "server-only";
+import {failureCode} from "../execution/status";
+import {interrupted} from "../execution/recovery";
 import { ActionError } from "@/lib/action";
 import { createHash } from "node:crypto";
 import { fetchPosting } from "@/lib/posting-fetch";
@@ -19,14 +21,15 @@ import { dateEvidence, evidenceFromText } from "./date-evidence";
 export async function resolveIntake(input: IntakeInput, signal: AbortSignal): Promise<DiscoveryInput> {
   const value = intakeSchema.parse(input); signal.throwIfAborted();
   let jd = value.jd.trim(); let url = value.url.trim();
+  let complete=Boolean(jd);
   if (!jd) {
     const result = await fetchPosting(url);
     signal.throwIfAborted();
     if (!result.ok) throw new ActionError(result.error);
-    jd = result.text; url = result.url;
+    jd = result.text; url = result.url; complete=result.source==="structured";
   }
   return discoveryInputSchema.parse({ source: value.jd.trim() ? "TEXT" : "URL", externalId: url || createHash("sha256").update(jd).digest("hex"),
-    url, company: value.company, role: value.role, jd, complete: true, postingEvidence: evidenceFromText(jd) });
+    url, company: value.company, role: value.role, jd, complete, postingEvidence: evidenceFromText(jd) });
 }
 
 async function fromStartup(startup: FoundStartup, signal: AbortSignal): Promise<DiscoveryInput> {
@@ -43,12 +46,21 @@ async function fromStartup(startup: FoundStartup, signal: AbortSignal): Promise<
 }
 
 /** Explicit exclusions are exact company constraints. Role titles are search hints, not exact filters. */
-export async function collectDiscovery(config: DiscoveryConfig, preferences: DiscoveryPreferences, signal: AbortSignal): Promise<{ postings: DiscoveryInput[]; sources: SourceResult[] }> {
+export async function collectDiscovery(config: DiscoveryConfig & {scanId?:string}, preferences: DiscoveryPreferences, signal: AbortSignal): Promise<{ postings: DiscoveryInput[]; sources: SourceResult[] }> {
   const sources = [...new Set(config.sources)];
   let webSources: SourceResult[] = [];
+  // Resolve the sole subscription dependency before starting other fetches.
+  // A usage hold cannot discard completed sibling results.
+  let web:Awaited<ReturnType<typeof collectWebDiscovery>>|undefined;
+  let webError:unknown;
+  if(sources.includes("WEB")){
+    signal.throwIfAborted();
+    try{web=await collectWebDiscovery(config,preferences,signal);}
+    catch(error){if(interrupted(error)||["model-unavailable","auth","context","transport"].includes(failureCode(error)??""))throw error;webError=error;}
+  }
   const outcomes = await Promise.allSettled(sources.map(async source => {
     signal.throwIfAborted();
-    if (source === "WEB") { const result = await collectWebDiscovery(config, preferences, signal); webSources = result.sources; return result.postings; }
+    if (source === "WEB") { if(!web)throw webError; webSources = web.sources; return web.postings; }
     if (source === "JSEARCH") {
       const jobConfig = await loadJobSearchConfig();
       if (jobConfig.source !== "JSEARCH") throw new ActionError("Select JSearch and configure its key in Settings → Job search.");
@@ -74,7 +86,7 @@ export async function collectDiscovery(config: DiscoveryConfig, preferences: Dis
               try { const full = await postingDetails("JSEARCH", credentials, posting, context); if (full) { description = full; complete = true; } } catch { signal.throwIfAborted(); }
               if (!complete && posting.url) {
                 const fetched = await fetchPosting(posting.url); signal.throwIfAborted();
-                if (fetched.ok) { description = fetched.text; complete = true; }
+                if (fetched.ok && fetched.source==="structured") { description = fetched.text; complete = true; }
               }
             }
             if (!matchesPreferences({ company: posting.company, role: posting.title, remote: posting.remote, location: posting.place, salary: posting.salary, jd: description }, { ...preferences, includeUnknownExperience: true })) continue;
@@ -98,6 +110,7 @@ export async function collectDiscovery(config: DiscoveryConfig, preferences: Dis
     return result;
   }));
   signal.throwIfAborted();
+  for (const outcome of outcomes) if (outcome.status==="rejected" && interrupted(outcome.reason)) throw outcome.reason;
   return {
     postings: outcomes.flatMap(result => result.status === "fulfilled" ? result.value : []),
     sources: [...webSources, ...outcomes.map((result, index) => ({ source: sources[index], found: result.status === "fulfilled" ? result.value.length : 0,

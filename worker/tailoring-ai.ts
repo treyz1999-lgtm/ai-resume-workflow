@@ -1,3 +1,4 @@
+import { selectionFields } from "./models";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -12,7 +13,7 @@ import {
 
 const adapter = new CodexAdapter(undefined,undefined,180000,value=>value);
 const faangAdapter = new CodexAdapter(undefined,undefined,180000,value=>value,false,128_000);
-const bodySchema=z.object({model:z.string().max(160),data:z.record(z.string(),z.unknown()),mode:z.enum(["v5","faang","faang-packets"]).default("v5"),executionId:z.uuid().optional()}).strict();
+const bodySchema=z.object({...selectionFields,model:z.string().max(160),data:z.record(z.string(),z.unknown()),mode:z.enum(["v5","faang","faang-packets"]).default("v5"),executionId:z.uuid().optional()}).strict();
 const runtimeSchema = z.object({
   runKey: z.string().regex(/^[A-Za-z0-9_-]{1,160}$/),
   sourceKey: z.string().min(1).max(256),
@@ -62,7 +63,7 @@ export async function handleTailoringAI(request:IncomingMessage,response:ServerR
   try{
     const chunks:Buffer[]=[];let bytes=0;
     for await(const chunk of request){const b=Buffer.from(chunk);bytes+=b.length;if(bytes>8*1024*1024){send(413,{code:"context"});return true;}chunks.push(b);}
-    const {data,model,mode,executionId}=bodySchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    const {data,model,mode,executionId,effort,runKey}=bodySchema.parse(JSON.parse(Buffer.concat(chunks).toString("utf8")));
     const clarification=task==="clarify"||task==="clarify-review";
     if(clarification&&mode!=="faang-packets")throw Error("Bookkeeper tasks require packet tailoring.");
     if (mode === "v5" && (task === "compose" || task === "space")) throw new Error("This task is V6-only.");
@@ -80,7 +81,7 @@ export async function handleTailoringAI(request:IncomingMessage,response:ServerR
       ? packetInstructions[packetTask]+"\n\n"+JSON.stringify(Object.fromEntries(Object.entries(data).filter(([key])=>key!=="_runtime")))
       : taskPrompt(task as Task,data,mode==="v5"?"v5":"faang");
     failureStage="execution";
-    const result=await (mode !== "v5" ? faangAdapter : adapter).execute({id:executionId??randomUUID(),prompt,model:model||undefined,...(agent?.checkpoint ? { threadId: agent.checkpoint.threadId } : {}),outputSchema:z.toJSONSchema(taskSchema)},controller.signal,async event=>{
+    const result=await (mode !== "v5" ? faangAdapter : adapter).execute({id:executionId??randomUUID(),effort,runKey,prompt,model:model||undefined,...(agent?.checkpoint ? { threadId: agent.checkpoint.threadId } : {}),outputSchema:z.toJSONSchema(taskSchema)},controller.signal,async event=>{
       if (agent && event.type === "checkpoint" && event.threadId) await agent.save(event.threadId, event.turnId);
     });
     if (agent && result.threadId) {

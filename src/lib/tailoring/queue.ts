@@ -1,4 +1,7 @@
 import "server-only";
+import {connectionStage,loadHold,queueLabel} from "../execution/status";
+import {postingLabel} from "./posting-label";
+import {subscriptionHeld,waitStage,resumeStage} from "../execution/recovery";
 import { randomUUID } from "node:crypto";
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
@@ -23,15 +26,41 @@ const transaction = <T>(fn: (tx: Tx) => Promise<T>) => prisma.$transaction(async
   return fn(tx);
 }, { timeout: 25_000 });
 
+function conflictSummary(conflicts:{generation:number;state:string;findings:unknown;decision:unknown}[]){
+  const labels:Record<string,string>={
+    WAITING:"Manager waiting for capacity",RESERVED:"Manager reviewing evidence conflict",
+    DECIDED:"Manager decision awaiting validation",RESOLVED:"Manager advised using only supported wording",
+    REVIEW:"Manager requested human review of conflicting evidence"
+  };
+  // Only expose the question and validated rationale. Never copy raw worker payloads or source references.
+  return conflicts.map(item=>{
+    const questions=(item.findings as {findings?:unknown}|null)?.findings;
+    const question=Array.isArray(questions)&&typeof questions[0]==="string"?questions[0].slice(0,250):"";
+    const rationale=(item.decision as {rationale?:unknown}|null)?.rationale;
+    const explanation=item.state==="RESOLVED"&&typeof rationale==="string"?rationale.slice(0,400):"";
+    return ["Revision "+item.generation,labels[item.state]??"Review needed",question,explanation].filter(Boolean).join(" · ");
+  }).join("\n")||null;
+}
+
 export async function loadQueue(): Promise<QueueView> {
-  const [control, rows] = await Promise.all([
+  const [hold,settings,control, rows] = await Promise.all([
+    loadHold(prisma),
+    prisma.discoveryControl.findUnique({where:{id:"discovery"},select:{config:true}}),
     prisma.tailoringControl.findUnique({ where: { id: "queue" } }),
     prisma.tailoringSelection.findMany({ orderBy: { position: "asc" }, select: {
-      id: true, position: true, status: true, stage: true, error: true, score: true, generation: true, matchReport:true,
+      id: true, retryAt:true,disconnects:true, kbSnapshotId:true,
+      conflicts:{select:{state:true,generation:true,findings:true,decision:true},orderBy:{updatedAt:"desc"}},
+      selectedPosting:true, admissionReason:true, position: true, status: true, stage: true, error: true, score: true, generation: true, matchReport:true,
       posting: { select: { company: true, role: true } }, revisions: { select: { id: true, kind: true, format: true, generation: true } },
     } }),
   ]);
-  return { paused: control?.paused ?? false, rows: rows.map(row => ({ id: row.id, ...row.posting, position: row.position,
+  // Avoid loading entire evidence snapshots just to identify the execution provider.
+  const configured=new Set(hold?(await prisma.tailoringSelection.findMany({where:{status:"QUEUED",
+    frozen:{path:["provider"],equals:"configured"}},select:{id:true}})).map(row=>row.id):[]);
+  const isCodex=(row:typeof rows[number])=>row.kbSnapshotId?!configured.has(row.id):configFrom(settings?.config).provider==="codex";
+  return { hold:rows.some(row=>row.status==="QUEUED"&&isCodex(row))?hold:null,paused: control?.paused ?? false, rows: rows.map(row => ({ id: row.id,
+    label:queueLabel(row,!!control?.paused,isCodex(row)?hold:null),retryAt:row.retryAt?.toISOString()??null,
+    managerDecision:conflictSummary(row.conflicts), admissionReason:row.admissionReason, ...postingLabel(row), position: row.position,
     status: row.status as QueueStatus, stage: row.stage, error: row.error, score: row.score,
     ...((row.matchReport as {report?:{method?:string}}|null)?.report?.method===PACKET_TAILORING_POLICY ? {scoreKind:"simulated" as const} : {}),
     documents: row.status === "PENDING" ? row.revisions.filter(doc => doc.generation === row.generation) : [] })) };
@@ -77,7 +106,14 @@ export async function retryRun(id: string) {
     if (!row) throw new ActionError("Only failed or cancelled preparations can be retried.");
     const restartPlan = row.stage === "Update project library" || row.stage === "Build context matrix" || row.stage === "Publish portfolio packets";
     const rewrite = row.stage === "Verification failed" || row.stage === "Revise document";
-    const data: Prisma.TailoringSelectionUpdateInput = { status: "QUEUED", stage: "Waiting to retry", owner: null, leaseUntil: null, error: null, cancelRequested: false };
+    const data: Prisma.TailoringSelectionUpdateInput = { status: "QUEUED", retryAt:null,disconnects:0,stage: "Waiting to retry", owner: null, leaseUntil: null, error: null, cancelRequested: false };
+    if(row.stage==="Model unavailable" && row.frozen){
+      const config=configFrom((await tx.discoveryControl.findUnique({where:{id:"discovery"}}))?.config);
+      if(config.provider!=="codex")throw new ActionError("Reconnect Codex to retry this subscription run.");
+      const frozen=row.frozen as unknown as FrozenInput;
+      data.frozen=asJson({...frozen,model:config.tailoring?.model??config.model,effort:config.tailoring?.effort,
+        bookkeeper:config.bookkeeper,modelRevision:randomUUID()});
+    }
     if (restartPlan || rewrite) {
       const prior = Array.isArray(row.history) ? row.history : [];
       const isV6=(row.frozen as {options?:{mode?:string}}|null)?.options?.mode==="faang";
@@ -107,18 +143,22 @@ export async function claimRun(now = new Date()) {
     if ((await tx.tailoringControl.findUnique({ where: { id: "queue" } }))?.paused) return null;
     if (await tx.tailoringSelection.count({ where: { status: "RUNNING" } })) return null;
     if (await tx.evidencePreparationJob.count({where:{status:"RUNNING",leaseUntil:{gt:now}}})) return null;
-    const row = await tx.tailoringSelection.findFirst({ where: { status: "QUEUED" }, orderBy: { position: "asc" }, include: { posting: true } });
-    if (!row) return null;
+    const row = await tx.tailoringSelection.findFirst({ where: { status: "QUEUED",stage:{in:[waitStage,resumeStage,connectionStage]} }, orderBy: { position: "asc" }, include: { posting: true } })
+      ?? await tx.tailoringSelection.findFirst({ where: { status: "QUEUED" }, orderBy: { position: "asc" }, include: { posting: true } });
+    if (!row || (row.retryAt && row.retryAt>now) || (row.startAfter && row.startAfter>now)) return null;
+    const config = configFrom((await tx.discoveryControl.findUnique({ where: { id: "discovery" } }))?.config);
+    const provider = (row.frozen as {provider?:string}|null)?.provider ?? config.provider;
+    if (provider==="codex" && await subscriptionHeld(tx)) return null;
     const owner = randomUUID();
-    const state = { status: "RUNNING", stage: "Preparing", owner, leaseUntil: new Date(now.getTime() + LEASE_MS) };
+    const state = { status: "RUNNING", retryAt:null,stage: [waitStage,resumeStage,connectionStage].includes(row.stage)?"Resuming":"Preparing", owner, leaseUntil: new Date(now.getTime() + LEASE_MS) };
     if (row.kbSnapshotId && row.frozen) return tx.tailoringSelection.update({ where: { id: row.id }, data: state });
     const preference = await tx.setting.findUnique({ where: { key: "workflow.tailoring" } });
     let options = DEFAULT_TAILORING_PREFERENCES;
     if (preference) {
       try { options = tailoringPreferencesSchema.safeParse(JSON.parse(preference.value)).data ?? options; } catch { /* Same default as the Knowledge editor for malformed legacy settings. */ }
     }
-    const config = configFrom((await tx.discoveryControl.findUnique({ where: { id: "discovery" } }))?.config);
-    const frozen: Omit<FrozenInput,"kb"> = { jd: row.posting.jd, role: row.posting.role, company: row.posting.company, preparedAt: now.toISOString(), provider: config.provider, model: config.model, options };
+    const selected=(row.selectedPosting??row.posting) as Pick<typeof row.posting,"jd"|"role"|"company"|"url"|"source"|"extracted">;
+    const frozen: Omit<FrozenInput,"kb"> = { jd:selected.jd,role:selected.role,company:selected.company,url:selected.url,source:selected.source,extracted:selected.extracted, preparedAt: now.toISOString(), provider: config.provider, model: config.tailoring?.model ?? config.model, effort:config.tailoring?.effort, bookkeeper:config.bookkeeper, options };
     if(options.mode==="faang"&&options.track==="swe"&&process.env.DOSSIER_PACKET_TAILORING==="1") {
       let packetEvidence;
       try{packetEvidence=await freezeTailoringEvidenceInTransaction("swe",tx);}

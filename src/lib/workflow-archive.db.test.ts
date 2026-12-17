@@ -47,6 +47,35 @@ async function prepared() {
   return { run, revision, application };
 }
 
+it("keeps subscription holds local across export and restore", async () => {
+  const key = "workflow-manager.subscription.v1";
+  const value = JSON.stringify({reason:"reserve",remaining:10});
+  await db.setting.create({data:{key,value}});
+  const archive = await exportWorkflowArchive(db);
+  expect(archive.payload.Setting.some(row => row.key === key)).toBe(false);
+  archive.payload.Setting.push({key,value:JSON.stringify({reason:"ready"})});
+  await restoreWorkflowArchive(checksum(archive),db);
+  expect((await db.setting.findUniqueOrThrow({where:{key}})).value).toBe(value);
+});
+
+it("upgrades pre-2.1 archives with historical postings and frozen submissions", async () => {
+  const {run} = await prepared();
+  const archive = await exportWorkflowArchive(db);
+  const posting = archive.payload.DiscoveryPosting.find(row => row.id === run.postingId)!;
+  Object.assign(posting, { complete: true, coverage: { score: 81 }, analysisError: "invalid", url: "https://example.org/old" });
+  for (const row of archive.payload.DiscoveryPosting)
+    for (const key of ["analysisState","autoDecision","capturedCompany","capturedRole"]) delete row[key];
+  for (const row of archive.payload.TailoringSelection)
+    for (const key of ["disconnects","retryAt","selectedPosting","admissionReason","startAfter","recovery"]) delete row[key];
+  await restoreWorkflowArchive(checksum(archive), db);
+  expect(await db.discoveryPosting.findUniqueOrThrow({where:{id:run.postingId}})).toMatchObject({
+    analysisState:"FALLBACK", coverage:null, autoDecision:{outcome:"historical"}
+  });
+  expect(await db.tailoringSelection.findUniqueOrThrow({where:{id:run.id}})).toMatchObject({
+    status:"SUBMITTED",disconnects:0,selectedPosting:{url:"https://example.org/old",jd:"SQL engineer"},frozen:run.frozen
+  });
+});
+
 it("restores binary documents, frozen submissions, KB architecture and tracker links into an empty database", async () => {
   const fixture = await prepared();
   const archive = await exportWorkflowArchive(db);

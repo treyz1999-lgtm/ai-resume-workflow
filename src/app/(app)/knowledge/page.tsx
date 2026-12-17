@@ -14,6 +14,7 @@ import { ProjectMatrix } from "./project-matrix";
 import { ProjectEngineeringEntry } from "./project-engineering-entry";
 import { WorkflowPreferencesEditor } from "./preferences-editor";
 import { loadPreparationStatus } from "@/lib/evidence-packets/preparation-status";
+import {WorkflowHold} from "@/components/workflow-hold";
 import { PreparationRetry } from "./preparation-retry";
 
 export const metadata: Metadata = { title: "Knowledge base" };
@@ -38,6 +39,7 @@ export default async function KnowledgePage({ searchParams }: { searchParams: Pr
       <Card className="flex flex-col gap-4">
         <h2 className="text-xl font-medium">Project library</h2>
         {preparation && <div className="text-sm text-muted" role="status">
+          {"hold" in preparation && <WorkflowHold hold={preparation.hold}/>}
           <p>{preparation.message}</p>
           {preparation.retryIds.length > 0 && <PreparationRetry />}
         </div>}

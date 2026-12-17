@@ -8,6 +8,9 @@ import { discoveryInputSchema, discoveryAnalysisSchema } from "../src/lib/discov
 import { analyzeWithCorrection, AnalysisValidationError, DISCOVERY_CONTEXT_MAX_BYTES } from "../src/lib/discovery/analysis-task";
 import { ExecutionError } from "./rpc";
 import { CodexAdapter } from "./codex";
+import { conflictPrompt, conflictRequest } from "../src/lib/execution/conflicts";
+import { decision } from "../src/lib/execution/management";
+import { postgresStore, WorkflowManager } from "./workflow-manager";
 import {packetDraftSchema, semanticReviewSchema} from "../src/lib/evidence-packets/preparation-task";
 import { handleTailoringAI } from "./tailoring-ai";
 import { handleProjectMatrix } from "./project-matrix";
@@ -22,7 +25,16 @@ import { previewPdf } from "./pdf-preview";
 
 const token = process.env.DOSSIER_SECRET;
 if (!token || token.length < 32 || !process.env.DATABASE_URL) throw new Error("Worker configuration is missing.");
+import {modelStore,selectionFields} from "./models";
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 6 });
+CodexAdapter.models=modelStore(pool);
+CodexAdapter.manager = new WorkflowManager(postgresStore(pool));
+let usageTimer: NodeJS.Timeout | undefined;
+async function monitorUsage() {
+  try { await adapter.pollUsage(); }
+  catch { console.error("Usage monitor unavailable. Retrying."); }
+  if (!closing) usageTimer = setTimeout(monitorUsage, 15_000);
+}
 const store = new ExecutionStore(pool);
 const adapter = new CodexAdapter();
 const runner = new ExecutionRunner(store, adapter);
@@ -58,15 +70,30 @@ const server = createServer(async (request, response) => {
   const path = request.url ?? "";
   const method = request.method;
   try {
+    if (method === "POST" && path === "/manager/resolve") {
+      const input=conflictRequest.parse(await body(request,128_000));
+      const controller=new AbortController();
+      const abort=()=>controller.abort();
+      response.on("close",abort);
+      const executor=new CodexAdapter(undefined,undefined,90_000,value=>decision.parse(value));
+      try {
+        const result=await executor.execute({id:input.id,effort:input.effort,runKey:input.runKey,model:input.model||undefined,
+          prompt:conflictPrompt(input),outputSchema:z.toJSONSchema(decision)},controller.signal,()=>{});
+        return json(response,result.structured);
+      } catch(error) {
+        if(!response.destroyed)json(response,{code:error instanceof ExecutionError?error.code:"invalid-result"},503);
+      } finally {response.off("close",abort);executor.close();}
+      return;
+    }
     if (method === "POST" && path === "/evidence/prepare") {
-      const input = z.object({id:z.uuid(),stage:z.enum(["build","validate"]),prompt:z.string().min(1),model:z.string().max(160)}).strict().parse(await body(request, 8 * 1024 * 1024));
+      const input = z.object({...selectionFields,id:z.uuid(),stage:z.enum(["build","validate"]),prompt:z.string().min(1),model:z.string().max(160)}).strict().parse(await body(request, 8 * 1024 * 1024));
       const controller = new AbortController();
       const abort = () => controller.abort();
       response.on("close", abort);
       const schema = input.stage === "build" ? packetDraftSchema : semanticReviewSchema;
       const executor = new CodexAdapter(undefined, undefined, 180_000, value => schema.parse(value), false, 512_000);
       try {
-        const result = await executor.execute({id:input.id,prompt:input.prompt,model:input.model||undefined,outputSchema:z.toJSONSchema(schema)},controller.signal,()=>{});
+        const result = await executor.execute({id:input.id,effort:input.effort,runKey:input.runKey,prompt:input.prompt,model:input.model||undefined,outputSchema:z.toJSONSchema(schema)},controller.signal,()=>{});
         if (!response.destroyed) json(response,{structured:result.structured,tokens:result.tokenConsumption??null});
       } catch (error) {
         if (!response.destroyed) json(response,{code:error instanceof ExecutionError?error.code:"transport",tokens:error instanceof ExecutionError?error.tokenConsumption:null},503);
@@ -78,17 +105,29 @@ const server = createServer(async (request, response) => {
     }
       if (await handleProjectMatrix(request, response) || await handleTailoringAI(request, response) || await handleTailoringRender(request, response) || await handleStatusReport(request, response) || await handleWebSearch(request, response)) return;
     if (method === "POST" && path === "/discovery/analyze") {
-      const input = z.object({ posting: discoveryInputSchema, kb: z.unknown(), model: z.string().max(160) }).strict().parse(await body(request, DISCOVERY_CONTEXT_MAX_BYTES));
+      const input = z.object({ ...selectionFields, posting: discoveryInputSchema, kb: z.unknown(), model: z.string().max(160), checkpoint:z.boolean().optional(), rejected:discoveryAnalysisSchema.nullable().optional() }).strict().parse(await body(request, DISCOVERY_CONTEXT_MAX_BYTES));
       const controller = new AbortController();
       const abort = () => { if (!response.writableEnded) controller.abort(); };
       response.on("close", abort);
+      let first=true;
+      let rejected:unknown=null;
+      const checkpoint=Error("Save rejected discovery response");
       try {
         const result = await analyzeWithCorrection(input.posting, input.kb, async prompt => {
-          const output = await discoveryAdapter.execute({ id: "discovery", prompt, model: input.model || undefined, outputSchema: z.toJSONSchema(discoveryAnalysisSchema) }, controller.signal, () => {});
+          if (!first && input.checkpoint && input.rejected===undefined) throw checkpoint;
+          if (first && input.rejected!==undefined) {
+            first=false;
+            if(input.rejected===null)throw new ExecutionError("invalid-result");
+            return input.rejected;
+          }
+          first=false;
+          const output = await discoveryAdapter.execute({ id: "discovery", effort:input.effort,runKey:input.runKey, prompt, model: input.model || undefined, outputSchema: z.toJSONSchema(discoveryAnalysisSchema) }, controller.signal, () => {});
+          rejected=output.structured;
           return output.structured;
         }, controller.signal);
         return json(response, result);
       } catch (error) {
+        if(error===checkpoint)return json(response,{rejected},202);
         return json(response, { code: error instanceof AnalysisValidationError ? error.reason : error instanceof ExecutionError ? error.code : "invalid-result" }, 503);
       } finally { response.off("close", abort); }
     }
@@ -176,6 +215,7 @@ async function start() {
     try { await pool.query('SELECT id FROM "ExecutionRun" LIMIT 1'); break; }
     catch { if (attempt >= 59) throw new Error("Worker database is not ready."); await new Promise(resolve => setTimeout(resolve, 1000)); }
   }
+  void monitorUsage();
   server.listen(Number(process.env.WORKER_PORT ?? 4310), "0.0.0.0", () => console.log("Execution worker ready."));
   while (!closing) {
     try { activeTick = runner.tick(); await activeTick; } catch { console.error("Execution queue unavailable; retrying."); }
@@ -184,6 +224,7 @@ async function start() {
 }
 async function shutdown() {
   if (closing) return;
+  clearTimeout(usageTimer);
   closing = true; runner.stop(); server.close(); adapter.close(); discoveryAdapter.close(); closeWebSearch();
   // Let cancellation record the interrupted state; the lease recovers a hard kill.
   const deadline = setTimeout(() => process.exit(1), 10_000);

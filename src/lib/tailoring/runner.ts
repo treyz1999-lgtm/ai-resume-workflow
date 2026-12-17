@@ -1,8 +1,12 @@
 import "server-only";
+import {connectionStage,diagnostic,failureCode,retryConnection} from "../execution/status";
+import {interrupted,waitStage} from "../execution/recovery";
+import {journalFor} from "./journal";
+import {managerResolver,resolvers} from "./conflict-resolution";
 import type { TailoringSelection } from "@/generated/prisma/client";
 import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
-import { asJson, claimRun, LEASE_MS, ownedWrite } from "./queue";
+import { asJson, LEASE_MS, ownedWrite } from "./queue";
 import { clarifyPacketPlan, planProjects, composeResume, editResume, reviewResume, reviewRenderedSpace } from "./workflow";
 import { renderTailoring } from "./render";
 import type { FrozenInput, RenderedDocument, ReviewResult, SelectionPlan, TailoredContent } from "./contracts";
@@ -12,6 +16,13 @@ import {assertProtectedSections} from "./grounding";
 import {isCorrectableFitFailure} from "./recovery";
 import {adjudicatePageSpace} from "./review-adjudication";
 import {evidenceDigest} from "../evidence-packets/contracts";
+
+// Replacing an unavailable model must not grant new editorial or fit attempts.
+function correctionIdentity(value:unknown){
+  if(!value || typeof value!=="object" || Array.isArray(value))return null;
+  return evidenceDigest(Object.fromEntries(Object.entries(value).filter(([key])=>
+    !["model","effort","bookkeeper","modelRevision"].includes(key))));
+}
 
 export async function executeTailoring(run: TailoringSelection) {
   const attemptStarted = Date.now();
@@ -42,10 +53,14 @@ export async function executeTailoring(run: TailoringSelection) {
     const snapshot = await prisma.knowledgeSnapshot.findUniqueOrThrow({ where: { id: run.kbSnapshotId! } });
     const frozen=run.frozen as unknown as Omit<FrozenInput,"kb">;
     const input: FrozenInput = { ...frozen, kb: snapshot.payload, runtimeRunId:frozen.runtimeRunId ?? run.id };
+    const journal=(stored:unknown)=>journalFor(input,run.generation,stored,async state=>{await save({recovery:asJson(state)});});
+    let progress=journal(run.recovery);
+    resolvers.set(input,managerResolver(run,input,signal.signal));
     if(input.packetEvidence){
       const {exportDigest,...payload}=input.packetEvidence;
       if(payload.profileSnapshotId!==snapshot.id||evidenceDigest(payload)!==exportDigest)throw Error("Frozen packet evidence was changed.");
     }else await checkFrozenFaangParents(input, run.kbSnapshotId!);
+    const identity=correctionIdentity(run.frozen);
     const previous = Array.isArray(run.history) ? run.history.at(-1) : null;
     if (previous && typeof previous === "object" && "reason" in previous && typeof previous.reason === "string") input.revisionFeedback = previous.reason;
     if (previous && typeof previous === "object" && "content" in previous && previous.content) input.priorContent = previous.content as unknown as TailoredContent;
@@ -54,7 +69,7 @@ export async function executeTailoring(run: TailoringSelection) {
     // A later explicit retry must retain the rejected baseline, identified as
     // an older draft from these exact frozen sources rather than current geometry.
     if(input.options.mode==="faang"&&(!input.priorContent||!input.renderFeedback)){
-      const baseline=Array.isArray(run.history)?run.history.toReversed().find(item=>item&&typeof item==="object"&&"frozen" in item&&JSON.stringify(item.frozen)===JSON.stringify(run.frozen)&&"content" in item&&item.content):undefined;
+      const baseline=Array.isArray(run.history)?run.history.toReversed().find(item=>item&&typeof item==="object"&&"frozen" in item&&correctionIdentity(item.frozen)===identity&&"content" in item&&item.content):undefined;
       if(baseline&&typeof baseline==="object"){
         if(!input.priorContent&&"content" in baseline)input.priorContent=baseline.content as unknown as TailoredContent;
         if(!input.renderFeedback&&"renderFeedback" in baseline&&baseline.renderFeedback){
@@ -77,7 +92,11 @@ export async function executeTailoring(run: TailoringSelection) {
     }
     if(input.packetEvidence&&plan.packetPlan?.clarifications.length){
       await save({stage:"Resolving focused Bookkeeper questions"});
-      plan=await clarifyPacketPlan(input,plan,signal.signal,async next=>{await save({plan:asJson(next)});},record);
+      plan=await clarifyPacketPlan(input,plan,signal.signal,async next=>{
+        delete progress.dependency;
+        progress.calls={};
+        await save({plan:asJson(next),recovery:asJson(progress)});
+      },record);
     }
     let theme = run.themeSnapshot as Record<string, unknown> | null;
     if (input.options.themeId && !theme) {
@@ -87,10 +106,11 @@ export async function executeTailoring(run: TailoringSelection) {
       await save({ themeSnapshot: asJson(theme) });
     }
     let content = run.content as unknown as TailoredContent | null;
-    if (input.options.mode === "faang" && (!plan.approvedContent || (input.revisionFeedback && !content))) {
+    if (input.options.mode === "faang" && (!plan.approvedContent || (input.revisionFeedback && !content && !progress.composed))) {
       await save({stage:"Planner selecting accomplishments and exact wording"});
       plan = await composeResume(input,plan,signal.signal,record);
-      await save({plan:asJson(plan)});
+      progress.composed=true;
+      await save({plan:asJson(plan),recovery:asJson(progress)});
     }
     if (!content) {
       await save({ stage: "Editing from frozen evidence" });
@@ -119,11 +139,12 @@ export async function executeTailoring(run: TailoringSelection) {
     if (!documents.length) fitFailure=await renderAndStore();
     const assessDraft=async()=>{
       if(fitFailure)return fitFailure;
-      if(input.options.mode==="faang"&&!input.packetEvidence){
+      if(input.options.mode==="faang"&&!input.packetEvidence&&!progress.spaceReviewed){
         await save({stage:"Planner evaluating rendered page space"});
         const space=await reviewRenderedSpace(input,plan!,content!,documents,signal.signal,record);
         plan={...plan!,renderedSpaceReview:space};
-        await save({plan:asJson(plan)});
+        progress.spaceReviewed=true;
+        await save({plan:asJson(plan),recovery:asJson(progress)});
       }
       await save({stage:"Reviewing PDF evidence and crafting"});
       const review=await reviewResume(input,plan!,content!,documents,signal.signal,record);
@@ -135,7 +156,7 @@ export async function executeTailoring(run: TailoringSelection) {
     const remaining={fit:3,editorial:2};
     for(const item of Array.isArray(run.history)?run.history:[]){
       if(!item || typeof item!=="object" || Array.isArray(item) || item.v6AutoCorrection!==true ||
-        JSON.stringify(item.frozen)!==JSON.stringify(run.frozen)) continue;
+        correctionIdentity(item.frozen)!==identity) continue;
       // Older runs stored the renderer failure inside the assessment.
       const report=item.report as {report?:{fitFailure?:string}}|null;
       const kind=item.correctionKind==="fit" || (!item.correctionKind && report?.report?.fitFailure) ? "fit" : "editorial";
@@ -148,14 +169,16 @@ export async function executeTailoring(run: TailoringSelection) {
       const nextGeneration=run.generation+1;
       const rendered=documents.find(doc=>doc.kind==="resume");
       const renderFeedback=rendered?{text:rendered.text,verification:rendered.verification}:fitFailure?{text:"",verification:{fitFailure:fitFailure.problems.join(" ")}}:undefined;
-      const history=[...(Array.isArray(run.history)?run.history:[]),{generation:run.generation,kbSnapshotId:run.kbSnapshotId,frozen:run.frozen,plan,content,report:assessed,reason:assessed.problems.join(" "),v6AutoCorrection:true,correctionKind,...(renderFeedback?{renderFeedback}:{})}];
+      const history=[...(Array.isArray(run.history)?run.history:[]),{generation:run.generation,kbSnapshotId:run.kbSnapshotId,frozen:run.frozen,plan,content,report:assessed,reason:assessed.problems.join("\n"),v6AutoCorrection:true,correctionKind,...(renderFeedback?{renderFeedback}:{})}];
       await save({history:asJson(history),generation:nextGeneration,content:Prisma.DbNull,stage:correctionKind==="fit"?"Planner correcting page fit":"Planner resolving review findings"});
       run.history=asJson(history) as typeof run.history;
       run.generation=nextGeneration;
+      progress=journal(null);
       input.revisionFeedback=assessed.problems.join("\n"); input.priorContent=content;
       input.renderFeedback=renderFeedback;
       plan=await composeResume(input,plan,signal.signal,record);
-      await save({plan:asJson(plan),content:Prisma.DbNull,stage:"Editor applying planner correction"});
+      progress.composed=true;
+      await save({plan:asJson(plan),recovery:asJson(progress),content:Prisma.DbNull,stage:"Editor applying planner correction"});
       content=await editResume(input,plan,signal.signal,record);
       assertProtectedSections(input,content);
       await save({content:asJson(content),stage:"Rendering corrected document"});
@@ -171,30 +194,39 @@ export async function executeTailoring(run: TailoringSelection) {
         status: submitted ? "SUBMITTED" : ready ? "PENDING" : "FAILED",
         stage: submitted ? "Verified revision after submission" : ready ? "Pending submission" : "Verification failed",
         score: ready ? review.score : null, error: ready ? null : review.problems.join(" ").slice(0, 2000) || "The reviewer could not verify this revision.",
-        matchReport: asJson(review), owner: null, leaseUntil: null,
+        matchReport: asJson(review), recovery:Prisma.DbNull, owner: null, leaseUntil: null,
       } });
     });
   } catch (error) {
     const active = { id: run.id, owner, status: "RUNNING", leaseUntil: { gt: new Date() } };
     await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: true }, data: { status: "CANCELLED", stage: "Cancelled", matchReport: asJson({ workflowMetrics: metrics() }), owner: null, leaseUntil: null } });
+    if(interrupted(error)){
+      await prisma.tailoringSelection.updateMany({where:{...active,cancelRequested:false},data:{
+        status:"QUEUED",stage:waitStage,error:null,owner:null,leaseUntil:null,matchReport:asJson({workflowMetrics:metrics()}),
+      }});
+      return;
+    }
+    const retry=retryConnection(error,run.disconnects);
+    const code=failureCode(error);
+    if(retry || diagnostic(code)){
+      await prisma.tailoringSelection.updateMany({where:{...active,cancelRequested:false},data:{
+        ...(retry?{...retry,stage:connectionStage,error:null}:{status:"FAILED",stage:"Requires attention",error:diagnostic(code),owner:null,leaseUntil:null}),
+        matchReport:asJson({workflowMetrics:metrics()})
+      }});
+      return;
+    }
     const message = error instanceof Error ? error.message.slice(0, 1000) : "Preparation failed.";
+    if(code==="model-unavailable"){
+      await prisma.tailoringSelection.updateMany({where:{...active,cancelRequested:false},data:{
+        status:"FAILED",stage:"Model unavailable",owner:null,leaseUntil:null,
+        error:"Save an available workflow model and effort in Discovery. Manual retry will apply the saved choices to remaining steps.",
+        matchReport:asJson({workflowMetrics:metrics()})
+      }});
+      return;
+    }
     const stage = /^V6 requires a current context matrix/.test(message) ? "Build context matrix" :
       /^(Preparation needs five projects|Add a name to the validated profile)/.test(message) ? "Update project library" :
       /FAANG claim cites|A claim references unsupported source evidence|Claim contains a metric absent|Unknown profile skill|overflow|printable page|one page|required hyperlink|missing protected fields|font cannot render/i.test(message) ? "Revise document" : "Preparation blocked";
-    await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: false }, data: { status: "FAILED", stage, error: message, matchReport: asJson({ workflowMetrics: metrics() }), owner: null, leaseUntil: null } });
+    await prisma.tailoringSelection.updateMany({ where: { ...active, cancelRequested: false }, data: { status: "FAILED", stage, error: message, recovery:Prisma.DbNull, matchReport: asJson({ workflowMetrics: metrics() }), owner: null, leaseUntil: null } });
   } finally { clearInterval(heartbeat); signal.abort(); }
-}
-
-const timers = globalThis as unknown as { tailoringTimer?: ReturnType<typeof setInterval>; tailoringBusy?: boolean };
-export function startTailoringQueue() {
-  if (timers.tailoringTimer) return;
-  const tick = async () => {
-    if (timers.tailoringBusy) return;
-    timers.tailoringBusy = true;
-    try { const run = await claimRun(); if (run) await executeTailoring(run); }
-    catch { console.error("[tailoring] Queue check failed. The next poll will retry."); }
-    finally { timers.tailoringBusy = false; }
-  };
-  timers.tailoringTimer = setInterval(() => void tick(), 5000);
-  timers.tailoringTimer.unref?.();
 }

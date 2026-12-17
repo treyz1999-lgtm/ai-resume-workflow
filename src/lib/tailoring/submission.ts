@@ -22,7 +22,7 @@ const metadata = z.object({
   experienceBand: z.string().nullish(),
   track: z.string().nullish(),
 });
-const frozenPosting = z.object({ company: z.string(), role: z.string(), jd: z.string() });
+const frozenPosting = z.object({ company: z.string(), role: z.string(), jd: z.string(),url:z.string().optional(),source:z.string().optional(),extracted:metadata.nullish() });
 
 export async function markTailoringSubmitted(
   selectionId: string, resumeRevisionId: string, letterRevisionId: string | null, date: string,
@@ -53,12 +53,14 @@ export async function markTailoringSubmitted(
       throw new ActionError("Select a verified letter from the same preparation as the resume.");
     }
     const posting = frozenPosting.parse(run.frozen);
-    const fields = metadata.parse(run.posting.extracted ?? {});
+    const selected=run.selectedPosting ? frozenPosting.parse(run.selectedPosting) : undefined;
+    const origin=posting.source!==undefined ? posting : selected;
+    const fields = metadata.parse((origin ? origin.extracted : run.posting.extracted) ?? {});
     const application = await tx.application.create({ data: {
       company: posting.company, role: posting.role, title: posting.role, postingText: posting.jd,
-      postingUrl: run.posting.url, location: fields.location ?? "", salary: fields.salaryOriginal ?? "",
+      postingUrl: origin?.url??run.posting.url, location: fields.location ?? "", salary: fields.salaryOriginal ?? "",
       trackerCsv: {
-        job_source: run.posting.source, job_track: fields.track ?? "",
+        job_source: origin?.source??run.posting.source, job_track: fields.track ?? "",
         experience_requirement: fields.experienceOriginal ?? "", salary_min: fields.salaryMin?.toString() ?? "",
         salary_max: fields.salaryMax?.toString() ?? "", resume_version: resumeRevisionId,
         cover_letter_sent: letterRevisionId ? "Yes" : "No",

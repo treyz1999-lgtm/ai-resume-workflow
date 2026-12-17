@@ -12,6 +12,17 @@ async function select(key: string) {
   const posting = await prisma().discoveryPosting.create({ data: { identityKey: key, occurrenceKey: key, source: "TEXT", externalId: key, role: key, jd: "Original fixture JD", complete: true, postingEvidence: {} } });
   return prisma().tailoringSelection.create({ data: { postingId: posting.id } });
 }
+it("presents the limiting window without leaking raw account data or overriding pauses",async()=>{
+  await select("hold");
+  const data={reason:"reserve",remaining:9,resetAt:1700000000000,nextCheck:1699990000000};
+  await prisma().setting.create({data:{key:"workflow-manager.subscription.v1",value:JSON.stringify({...data,extra:"private"})}});
+  const view=await loadQueue();
+  expect(view.hold).toEqual(data);
+  expect(view.rows[0].label).toBe("Waiting for usage reset");
+  await pauseQueue(true);
+  expect((await loadQueue()).rows[0].label).toBe("Manually paused");
+  expect(await claimRun()).toBeNull();
+});
 it("pauses and reorders FIFO, allows removal and serializes racing claims", async () => {
   const one = await select("one"), two = await select("two"), three = await select("three");
   await pauseQueue(true);

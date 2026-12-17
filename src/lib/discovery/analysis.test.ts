@@ -5,6 +5,7 @@ const { complete } = vi.hoisted(() => ({ complete: vi.fn() }));
 vi.mock("@/lib/ai", () => ({ getAiProvider: async () => ({ complete }) }));
 vi.mock("@/lib/action", () => ({ ActionError: class ActionError extends Error {} }));
 import { analyzePosting } from "./analysis";
+import { AiError } from "../ai/errors";
 export const posting: DiscoveryInput = { source: "TEXT", externalId: "test", url: "", company: "Fictional", role: "Engineer", jd: "Must know Python. SQL preferred. Experience: 0-2 years.", complete: true,
   postingEvidence: { raw: "", kind: "unknown", date: null, earliest: null, latest: null, observedAt: "2026-11-03T00:00:00.000Z", reposted: false } };
 const kb = { projects: [{ name: "Aurora", context: "Built Python services" }] };
@@ -14,6 +15,12 @@ export function analysis(): DiscoveryAnalysis {
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); complete.mockReset(); });
 describe("discovery source-evidence analysis", () => {
+  it("bounds malformed configured-provider output before returning a fallback code",async()=>{
+    complete.mockRejectedValue(AiError.of("invalid-output"));
+    await expect(analyzePosting(posting,kb,{...DEFAULT_DISCOVERY_CONFIG,provider:"configured"},new AbortController().signal))
+      .rejects.toMatchObject({code:"schema"});
+    expect(complete).toHaveBeenCalledTimes(2);
+  });
   it("includes the whole context and calculates literal keywords separately", () => {
     expect(discoveryPrompt(posting, kb)).toContain("Built Python services");
     expect(validateAnalysis(analysis(), posting, kb).keywords).toEqual([{ keyword: "Python", covered: true }, { keyword: "SQL", covered: false }]);
@@ -36,6 +43,22 @@ describe("discovery source-evidence analysis", () => {
     const value = await analyzePosting(posting, kb, { ...DEFAULT_DISCOVERY_CONFIG, provider: "configured" }, new AbortController().signal);
     expect(value.requirements).toHaveLength(2);
     expect(complete.mock.calls[0][0].messages[0].content).toContain("Built Python services");
+  });
+  it("resumes the single correction with the saved rejected inventory",async()=>{
+    vi.stubEnv("DOSSIER_SECRET","fixture");
+    const rejected=analysis();
+    rejected.requirements[0].kbQuotes=["unsupported"];
+    const request=vi.fn().mockResolvedValueOnce(Response.json({rejected},{status:202}))
+      .mockResolvedValueOnce(Response.json({code:"quota"},{status:503}))
+      .mockResolvedValueOnce(Response.json(analysis()));
+    vi.stubGlobal("fetch",request);
+    const save=vi.fn(async()=>{});
+    const signal=new AbortController().signal;
+    await expect(analyzePosting(posting,kb,DEFAULT_DISCOVERY_CONFIG,signal,{save})).rejects.toMatchObject({code:"quota"});
+    expect(save).toHaveBeenCalledWith(rejected);
+    await analyzePosting(posting,kb,DEFAULT_DISCOVERY_CONFIG,signal,{save,rejected});
+    expect(request.mock.calls[1][1].body).toBe(request.mock.calls[2][1].body);
+    expect(JSON.parse(request.mock.calls[2][1].body).rejected).toEqual(rejected);
   });
   it("uses the internal fixed subscription endpoint, never falls back", async () => {
     vi.stubEnv("DOSSIER_SECRET", "fictional-worker-token");

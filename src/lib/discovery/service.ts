@@ -1,4 +1,7 @@
 import "server-only";
+import {loadHold,queueLabel} from "../execution/status";
+import {postingLabel} from "../tailoring/posting-label";
+import {snapshotPosting} from "./admission";
 import { z } from "zod";
 import { ActionError } from "@/lib/action";
 import { prisma } from "@/lib/prisma";
@@ -13,13 +16,14 @@ import { removeWaiting } from "../tailoring/queue";
 const idsSchema = z.array(z.string().min(1).max(200)).min(1).max(100);
 
 export async function loadDiscovery(now = new Date()): Promise<DiscoveryView> {
-  const [control, scans, postings, selections] = await Promise.all([
+  const [hold,control, scans, postings, selections] = await Promise.all([
+    loadHold(prisma),
     prisma.discoveryControl.findUnique({ where: { id: "discovery" } }),
     prisma.discoveryScan.findMany({ orderBy: { createdAt: "desc" }, take: 30, select: {
-      id: true, input: true, status: true, stage: true, sourceResults: true, error: true, createdAt: true, finishedAt: true,
+      id: true, manual:true,config:true,retryAt:true,disconnects:true,input: true, status: true, stage: true, sourceResults: true, error: true, createdAt: true, finishedAt: true,
     } }),
     prisma.discoveryPosting.findMany({ orderBy: { lastSeenAt: "desc" }, include: { selection: { select: { id: true } } } }),
-    prisma.tailoringSelection.findMany({ where: { status: "QUEUED" }, orderBy: { position: "asc" }, select: { id: true, postingId: true, createdAt: true, posting: { select: { company: true, role: true } } } }),
+    prisma.tailoringSelection.findMany({ where: { status: "QUEUED" }, orderBy: { position: "asc" }, select: { id: true, selectedPosting:true, admissionReason:true, postingId: true, createdAt: true, posting: { select: { company: true, role: true } } } }),
   ]);
   const config = configFrom(control?.config);
   const sessionUntil = control?.sessionUntil && control.sessionUntil > now ? control.sessionUntil : null;
@@ -27,12 +31,17 @@ export async function loadDiscovery(now = new Date()): Promise<DiscoveryView> {
   const nextTickAt = !config.paused && nextTick && nextTick > now && discoveryAllowed(config, sessionUntil, now)
     && discoveryAllowed(config, sessionUntil, nextTick) ? nextTick.toISOString() : null;
   return {
+    hold:config.provider==="codex" || scans.some(row=>row.status==="QUEUED" && (row.config as {discovery?:DiscoveryConfig}|null)?.discovery?.provider==="codex")?hold:null,
     config, configured: Boolean(control), sessionUntil: sessionUntil?.toISOString() ?? null, nextTickAt,
-    scans: scans.map(row => ({ id: row.id, manualInput: Boolean(row.input), status: row.status, stage: row.stage, sourceResults: (row.sourceResults ?? []) as SourceResult[], error: row.error, createdAt: row.createdAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null })),
+    scans: scans.map(row => ({ id: row.id,
+      label:row.status==="QUEUED"&&!config.paused&&!row.manual&&!discoveryAllowed(config,sessionUntil,now)
+        ?"Waiting for scheduled window"
+        :queueLabel(row,config.paused&&!row.input,((row.config as {discovery?:DiscoveryConfig}|null)?.discovery?.provider??config.provider)==="codex"?hold:null),
+      retryAt:row.retryAt?.toISOString()??null, manualInput: Boolean(row.input), status: row.status, stage: row.stage, sourceResults: (row.sourceResults ?? []) as SourceResult[], error: row.error, createdAt: row.createdAt.toISOString(), finishedAt: row.finishedAt?.toISOString() ?? null })),
     postings: postings.map(row => ({ id: row.id, source: row.source, url: row.url, company: row.company, role: row.role, jd: row.jd, complete: row.complete,
       postingEvidence: postingEvidenceSchema.parse(row.postingEvidence), postedAt: row.postedAt?.toISOString() ?? null, firstSeenAt: row.firstSeenAt.toISOString(), lastSeenAt: row.lastSeenAt.toISOString(), sightings: row.sightings,
-      extracted: row.extracted as DiscoveryAnalysis["extracted"] | null, coverage: row.coverage as CoverageReport | null, kbSnapshotId: row.kbSnapshotId, state: postingStateSchema.parse(row.state), analysisError: row.analysisError, selected: Boolean(row.selection) })),
-    selections: selections.map(row => ({ id: row.id, postingId: row.postingId, company: row.posting.company, role: row.posting.role, createdAt: row.createdAt.toISOString() })),
+      extracted: row.extracted as DiscoveryAnalysis["extracted"] | null, coverage: row.coverage as CoverageReport | null, kbSnapshotId: row.kbSnapshotId, state: postingStateSchema.parse(row.state), analysisError: row.analysisError, analysisState:row.analysisState, selected: Boolean(row.selection) })),
+    selections: selections.map(row => ({ id: row.id, admissionReason:row.admissionReason, postingId: row.postingId, ...postingLabel(row), createdAt: row.createdAt.toISOString() })),
   };
 }
 
@@ -119,10 +128,15 @@ export async function selectForTailoring(ids: string[]): Promise<void> {
   await prisma.$transaction(async tx => {
     await scanLock(tx);
     const rows = await tx.discoveryPosting.findMany({ where: { id: { in: selected } } });
-    if (rows.length !== selected.length || rows.some(row => !row.complete || !row.coverage || row.analysisError || row.state === "DISMISSED")) {
-      throw new ActionError("Select postings with a complete description and successful coverage analysis. Restore dismissed postings first.");
+    if (rows.length !== selected.length || rows.some(row => !row.complete || !row.jd.trim() || row.state === "DISMISSED" ||
+      ((!row.coverage || row.analysisError) && !["FALLBACK","HELD"].includes(row.analysisState)))) {
+      throw new ActionError("Select postings with a complete description and successful coverage analysis or an available plain-text fallback. Restore dismissed postings first.");
     }
-    for (const postingId of selected) await tx.tailoringSelection.upsert({ where: { postingId }, create: { postingId }, update: {} });
+    for (const postingId of selected) {
+      const row=rows.find(item=>item.id===postingId)!;
+      await tx.tailoringSelection.upsert({where:{postingId},create:{postingId,selectedPosting:snapshotPosting(row)},update:{}});
+      if(!row.autoDecision)await tx.discoveryPosting.update({where:{id:postingId},data:{autoDecision:json({outcome:"manual"})}});
+    }
   });
 }
 export async function removeTailoringSelection(id: string): Promise<void> {

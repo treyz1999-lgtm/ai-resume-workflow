@@ -22,18 +22,13 @@ export async function register() {
     const { startInboxSchedule } = await import("@/lib/google/sync");
     startInboxSchedule();
 
-    // Discovery is independent of tailoring, with durable interval/window claims.
-    const { startDiscoverySchedule } = await import("@/lib/discovery/scheduler");
-    startDiscoverySchedule();
-    const { startTailoringQueue } = await import("@/lib/tailoring/runner");
-    startTailoringQueue();
     const preparationModel = process.env.DOSSIER_PACKET_PREPARATION_MODEL?.trim();
     if (preparationModel) {
       const { setPreparationEnabled } = await import("@/lib/evidence-packets/preparation");
       await setPreparationEnabled(preparationModel !== "off", preparationModel === "off" ? "" : preparationModel);
     }
-    const { startEvidencePreparation } = await import("@/lib/evidence-packets/preparation-runner");
-    startEvidencePreparation();
+    const { startWorkflowManager } = await import("@/lib/execution/supervisor");
+    startWorkflowManager();
 
     // Startup sources participate in the same discovery schedule. The legacy
     // daily startup timer would bypass the user's selected windows and sessions.

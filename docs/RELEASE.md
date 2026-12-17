@@ -6,6 +6,16 @@ M7 and the V1 release were approved on November 23, 2026. The fork release tag i
 
 The M7 full-archive contract uses checksummed version-1 JSON and `/api/workflow-backups`. The host-visible `backups/` directory is mounted at `/data/backups`. Backups contain profile/KB history, architecture assets, document references and generated revisions/sources/reports, workflow/discovery/tracker history and non-secret settings. They exclude API keys, Google authentication tokens and the separate Codex authentication volume. Archives still contain sensitive personal content and belong outside Git.
 
+## V2.1 upgrade from V2
+
+1. Pause the tailoring queue and stop scheduled scans. Let active operations reach a checkpoint. Create and verify a manual backup under Settings > Backups. Retain the old app and worker images, private configuration and database volumes. A workflow archive excludes in-flight worker attempts and authentication. For an exact operational rollback, take an offline database backup after stopping writes.
+2. Follow the upgrade procedure below with the app and worker from the same approved revision. Six migrations add recovery state, conflict and model records, Discovery decisions and selected posting snapshots. Existing complete postings are historical and will not automatically enter the queue. Failed analysis drops obsolete inferred coverage and extraction. Pre-upgrade selections use the posting metadata still available at migration time. Previously overwritten links cannot be reconstructed.
+3. Check both services, saved projects, packet status, historical submissions and the paused queue. In Discovery refresh the model list and verify each workflow's selection. Only models exposed by the connected account can be selected. Reconnect if prompted. Review any pending work before enabling scheduling or resuming the queue.
+4. Leave Auto-queue off for manual selection. Enabling it affects new eligible results only. The minimum compares preliminary evidence coverage inclusively. Zero includes complete fallbacks. Automatic entries allow at least 30 seconds for removal. No setting authorizes an external application submission.
+5. A subscription hold lasts until the manager confirms more than 10% remaining across applicable windows. Polling reads metadata every 15 minutes. Manual pauses persist. A disconnected worker can retry twice, after 15 and 60 seconds. An unsaved call may need to run again. If model access changes, review the warning and explicitly select a replacement before retrying.
+
+To roll back, stop both new services and use the previous version with its matching pre-upgrade backup in isolated volumes. Check records, documents and queue state before switching. Keep the upgraded volumes for recovery. Older applications may reject archives written with new columns.
+
 ## V2 packet rollout
 
 1. Create and verify a manual archive before upgrading. Retain the previous checkout and Compose images alongside the archive. V2 writes version-4 workflow archives, which include packet publication, captured source versions, and reviewed Bookkeeper answers. The preparation queue and individual model attempts are operational records outside the archive. The V2 importer also reads older supported archives.

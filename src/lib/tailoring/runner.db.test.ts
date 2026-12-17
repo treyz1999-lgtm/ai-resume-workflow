@@ -3,6 +3,7 @@ import type { createTestClient } from "@/test/db";
 import { resetDatabase } from "@/test/db";
 import { fictionalResume } from "@/lib/templates/v5";
 import { cancelRun, claimRun, loadQueue, retryRun } from "./queue";
+import {managerResolver} from "./conflict-resolution";
 import { executeTailoring } from "./runner";
 import { planProjects, composeResume, editResume, reviewResume, reviewRenderedSpace } from "./workflow";
 import { renderTailoring } from "./render";
@@ -72,6 +73,123 @@ beforeEach(async () => {
   vi.mocked(reviewRenderedSpace).mockResolvedValue({decision:"retain",reason:"No stronger supported addition fits this fixture.",options:[]});
 });
 afterAll(() => prisma().$disconnect());
+
+it("resumes after a socket failure without repeating the planner or charging a correction",async()=>{
+  const first=await claim();
+  vi.mocked(editResume).mockRejectedValueOnce(new TypeError("fetch failed",{cause:Object.assign(Error(),{code:"ECONNRESET"})}));
+  await executeTailoring(first);
+  const waiting=await row(first.id);
+  expect(waiting).toMatchObject({status:"QUEUED",disconnects:1,stage:"Waiting for connection",owner:null,generation:first.generation});
+  expect(await claimRun()).toBeNull();
+  await executeTailoring((await claimRun(waiting.retryAt!))!);
+  expect(planProjects).toHaveBeenCalledTimes(1);
+  expect(await row(first.id)).toMatchObject({status:"PENDING",generation:first.generation});
+});
+it("retains the frozen JD and changes only model choices after an explicit unavailable-model retry",async()=>{
+  const {DEFAULT_DISCOVERY_CONFIG}=await import("../discovery/contracts");
+  const config={...DEFAULT_DISCOVERY_CONFIG,model:"search",tailoring:{model:"prepare",effort:"high"},bookkeeper:{model:"books",effort:"low"}};
+  await prisma().discoveryControl.create({data:{id:"discovery",config}});
+  const first=await claim();
+  expect(first.frozen).toMatchObject({model:"prepare",effort:"high",bookkeeper:config.bookkeeper});
+  vi.mocked(planProjects).mockRejectedValueOnce(Object.assign(Error("missing"),{code:"model-unavailable"}));
+  await executeTailoring(first);
+  expect((await row(first.id)).stage).toBe("Model unavailable");
+  await prisma().discoveryControl.updateMany({data:{config:{...config,tailoring:{model:"replacement"}}}});
+  await retryRun(first.id);
+  const next=await claim();
+  expect(next.kbSnapshotId).toBe(first.kbSnapshotId);
+  expect(next.frozen).toMatchObject({model:"replacement",bookkeeper:config.bookkeeper,jd:"SQL is required."});
+});
+it("escalates uncertain execution after reserving a conflict and never asks twice",async()=>{
+  const run=await claim();
+  const resolve=managerResolver(run,run.frozen as unknown as FrozenInput,new AbortController().signal);
+  const question={entryId:"project",question:"Which release was measured?",factIds:["release"]};
+  const send=vi.fn(async()=>{
+    expect(await prisma().workflowConflict.findFirst()).toMatchObject({state:"RESERVED",attempts:1});
+    throw Object.assign(Error("dropped"),{code:"ECONNRESET"});
+  });
+  vi.stubEnv("DOSSIER_SECRET","fictional");
+  vi.stubGlobal("fetch",send);
+  try{
+    for(let i=0;i<2;i++)await expect(resolve(question,"Ambiguous release scope")).rejects.toThrow("human review");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(await prisma().workflowConflict.findFirst()).toMatchObject({state:"REVIEW",attempts:1});
+  }finally{vi.unstubAllGlobals();vi.unstubAllEnvs();}
+});
+it("persists a conflict through a hold, resolves once and rejects stale or unsafe decisions",async()=>{
+  const run=await claim();
+  const resolve=managerResolver(run,run.frozen as unknown as FrozenInput,new AbortController().signal);
+  const question={entryId:"project",question:"Who wrote it?",factIds:["ownership"]};
+  const key="workflow-manager.subscription.v1";
+  vi.stubEnv("DOSSIER_SECRET","fixture");
+  const requester=vi.fn(async(_url:string,options:{body:string})=>{
+    const {id,checkpoint}=JSON.parse(options.body);
+    return Response.json({conflict:id,checkpoint,action:"rephrase-supported",rationale:"Omit disputed facts."});
+  });
+  vi.stubGlobal("fetch",requester);
+  try{
+    await prisma().setting.create({data:{key,value:'{"reason":"quota"}'}});
+    await expect(resolve(question,"Conflicting ownership")).rejects.toMatchObject({code:"usage-unavailable"});
+    expect(requester).not.toHaveBeenCalled();
+    await prisma().setting.update({where:{key},data:{value:'{"reason":"ready"}'}});
+    await resolve(question,"Conflicting ownership");
+    await resolve(question,"Conflicting ownership");
+    expect(requester).toHaveBeenCalledTimes(1);
+    expect(await prisma().workflowConflict.findFirstOrThrow()).toMatchObject({state:"RESOLVED",attempts:1});
+    requester.mockResolvedValueOnce(Response.json({action:"approve"}));
+    await expect(resolve(question,"Different disagreement")).rejects.toThrow("human review");
+    await expect(resolve(question,"Different disagreement")).rejects.toThrow("human review");
+    expect(requester).toHaveBeenCalledTimes(2);
+    expect(await prisma().workflowConflict.count({where:{state:"REVIEW"}})).toBe(1);
+    const summary=(await loadQueue()).rows[0].managerDecision;
+    expect(summary).toContain("Manager requested human review");
+    expect(summary).toContain("Who wrote it?");
+    expect(summary).toContain("Omit disputed facts.");
+    expect(summary).not.toContain("ownership");
+  }finally{vi.unstubAllGlobals();vi.unstubAllEnvs();}
+});
+
+it.each(["plan","edit","review"])("reclaims a quota-interrupted %s without repeating completed stages",async stage=>{
+  const run=await claim();
+  const key="workflow-manager.subscription.v1";
+  const fail=async()=>{
+    await prisma().setting.create({data:{key,value:'{"reason":"quota"}'}});
+    throw Object.assign(Error("quota"),{code:"quota"});
+  };
+  if(stage==="plan")vi.mocked(planProjects).mockImplementationOnce(fail);
+  if(stage==="edit")vi.mocked(editResume).mockImplementationOnce(fail);
+  if(stage==="review")vi.mocked(reviewResume).mockImplementationOnce(fail);
+  await executeTailoring(run);
+  expect(await row(run.id)).toMatchObject({status:"QUEUED",stage:"Waiting for usage reset",owner:null,leaseUntil:null});
+  expect(await claimRun()).toBeNull();
+  await prisma().tailoringControl.upsert({where:{id:"queue"},create:{paused:true},update:{paused:true}});
+  await prisma().setting.update({where:{key},data:{value:'{"reason":"ready"}'}});
+  expect(await claimRun()).toBeNull();
+  await prisma().tailoringControl.update({where:{id:"queue"},data:{paused:false}});
+  const next=await claim();
+  expect(next.frozen).toEqual(run.frozen);
+  await executeTailoring(next);
+  expect((await row(run.id)).status).toBe("PENDING");
+  expect(planProjects).toHaveBeenCalledTimes(stage==="plan"?2:1);
+  expect(editResume).toHaveBeenCalledTimes(stage==="edit"?2:1);
+  expect(renderTailoring).toHaveBeenCalledTimes(1);
+  expect(reviewResume).toHaveBeenCalledTimes(stage==="review"?2:1);
+});
+
+it.each(["fit","editorial"])("resumes the editor on a %s correction without spending another planner correction",async kind=>{
+  const run=await claimPreparedV6();
+  if(kind==="fit")vi.mocked(renderTailoring).mockRejectedValueOnce(Error("must fit one page"));
+  else vi.mocked(reviewResume).mockResolvedValueOnce({verified:false,problems:["Material weakness."],score:null,report:{}});
+  vi.mocked(editResume).mockImplementationOnce(async input=>contentForInput(input))
+    .mockRejectedValueOnce(Object.assign(Error("quota"),{code:"quota"}));
+  await executeTailoring(run);
+  expect((await row(run.id)).status).toBe("QUEUED");
+  await executeTailoring(await claim());
+  const result=await row(run.id);
+  expect(result.status).toBe("PENDING");
+  expect(composeResume).toHaveBeenCalledTimes(2);
+  expect((result.history as {correctionKind:string}[]).filter(x=>x.correctionKind===kind)).toHaveLength(1);
+});
 
 it("keeps the guidance from an already frozen M4 run available for replay", () => {
   const historicalDigest = "a104965eb6e55ae7eb3f4c55aa6467a84d2eca49ac2ae31438dfa1aa42be1e76";
@@ -216,6 +334,20 @@ it("keeps two editorial corrections after three page-fit corrections",async()=>{
     .toEqual(["fit","fit","fit","editorial","editorial"]);
 });
 
+it.each(["fit","editorial"])("keeps exhausted %s attempts after an explicit model replacement",async kind=>{
+  const run=await claimPreparedV6();
+  const old={v6AutoCorrection:true,correctionKind:kind,frozen:run.frozen!};
+  const history=Array.from({length:kind==="fit"?3:2},()=>old);
+  await prisma().tailoringSelection.update({where:{id:run.id},data:{
+    status:"FAILED",owner:null,leaseUntil:null,stage:"Model unavailable",history:JSON.parse(JSON.stringify(history))
+  }});
+  if(kind==="fit")vi.mocked(renderTailoring).mockRejectedValue(new Error("Document text extends outside the printable page."));
+  else vi.mocked(reviewResume).mockResolvedValue({verified:false,problems:["Material issue"],score:null,report:{}});
+  const next=await retry(run.id);
+  expect(next).toMatchObject({status:"FAILED",stage:"Verification failed",generation:run.generation});
+  expect(next.frozen).toHaveProperty("modelRevision");
+  expect(renderTailoring).toHaveBeenCalledTimes(1);
+});
 it("recognizes fit corrections stored before separate budgets",async()=>{
   const run=await claimPreparedV6();
   const fitFailure="The rendered document must fit one page. Rendered pages: 2.";

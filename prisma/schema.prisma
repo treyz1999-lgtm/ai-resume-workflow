@@ -29,6 +29,8 @@ model DiscoveryControl {
 }
 
 model DiscoveryScan {
+  disconnects Int @default(0)
+  retryAt DateTime?
   id String @id @default(cuid())
   status String @default("QUEUED")
   manual Boolean @default(false)
@@ -67,14 +69,23 @@ model DiscoveryPosting {
   kbSnapshotId String?
   state String @default("NEW")
   analysisError String?
+  capturedCompany String?
+  capturedRole String?
+  analysisState String @default("PENDING")
+  autoDecision Json?
   selection TailoringSelection?
   @@index([identityKey, firstSeenAt])
   @@index([state, lastSeenAt])
 }
 
 model TailoringSelection {
+  disconnects Int @default(0)
+  retryAt DateTime?
   id String @id @default(cuid())
   postingId String @unique
+  selectedPosting Json?
+  admissionReason String?
+  startAfter DateTime?
   posting DiscoveryPosting @relation(fields: [postingId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
   position Int @unique @default(autoincrement())
@@ -89,12 +100,28 @@ model TailoringSelection {
   plan Json?
   content Json?
   themeSnapshot Json?
+  recovery Json?
+  conflicts WorkflowConflict[]
   score Int?
   matchReport Json?
   generation Int @default(1)
   history Json?
   revisions TailoringRevision[]
   submission TailoringSubmission?
+}
+
+model WorkflowConflict {
+  id String @id
+  runId String
+  run TailoringSelection @relation(fields:[runId],references:[id],onDelete:Cascade)
+  generation Int
+  checkpoint String
+  findings Json
+  attempts Int @default(0)
+  state String @default("WAITING")
+  decision Json?
+  updatedAt DateTime @updatedAt
+  @@index([runId,generation])
 }
 
 model TailoringControl {
@@ -174,7 +201,33 @@ model EvidencePreparationControl {
   model String @default("")
 }
 
+model WorkflowModel {
+  runKey String @id
+  requestedModel String?
+  requestedEffort String?
+  model String
+  effort String?
+  createdAt DateTime @default(now())
+  turns WorkflowModelTurn[]
+}
+
+model WorkflowModelTurn {
+  id String @id @default(uuid())
+  runKey String
+  run WorkflowModel @relation(fields:[runKey],references:[runKey],onDelete:Cascade)
+  threadId String
+  turnId String
+  threadModel String?
+  threadEffort String?
+  reportedModel String?
+  reportedEffort String?
+  createdAt DateTime @default(now())
+  @@index([runKey])
+}
+
 model EvidencePreparationJob {
+  disconnects Int @default(0)
+  retryAt DateTime?
   id String @id @default(cuid())
   entrySourceId String @unique
   sourceSetId String
@@ -183,6 +236,8 @@ model EvidencePreparationJob {
   leaseUntil DateTime?
   cancelRequested Boolean @default(false)
   draft Json?
+  effort String?
+  appliedOrdinal Int @default(0)
   feedback String?
   packetRevisionId String?
   model String

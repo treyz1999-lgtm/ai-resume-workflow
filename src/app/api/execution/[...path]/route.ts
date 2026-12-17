@@ -13,7 +13,7 @@ const run = z.object({
 });
 const connection = z.object({
   connected: z.boolean(), authType: z.string().nullable(), plan: z.string().nullable(), error: z.string().optional(),
-  models: z.array(z.object({ id: z.string(), name: z.string(), isDefault: z.boolean().optional() })),
+  models: z.array(z.object({ id: z.string(), name: z.string(), isDefault: z.boolean().optional(), efforts:z.array(z.string()).optional(), defaultEffort:z.string().optional() })),
   limits: z.array(z.object({ name: z.string(), usedPercent: z.number(), windowMinutes: z.number(), resetsAt: z.number().nullable() })),
 });
 const login = z.object({

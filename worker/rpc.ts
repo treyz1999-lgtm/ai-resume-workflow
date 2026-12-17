@@ -1,9 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-export type FailureCode = "auth" | "quota" | "context" | "cancelled" | "transport" | "invalid-result";
+export type FailureCode = "provider" | "model-unavailable" | "auth" | "quota" | "usage-unavailable" | "context" | "cancelled" | "transport" | "invalid-result";
 const messages: Record<FailureCode, string> = {
+  provider:"Codex could not complete the request. Review the workflow before retrying.",
+  "model-unavailable":"The selected model or reasoning effort is unavailable. Refresh workflow models.",
   auth: "Sign in to ChatGPT again before continuing this run.",
+  "usage-unavailable": "Subscription limits unavailable. Waiting for confirmation.",
   quota: "Your Codex usage limit was reached. This run is saved for later continuation.",
   context: "The request exceeds the model context capacity. No evidence was truncated.",
   cancelled: "Execution cancelled.",
@@ -17,11 +20,13 @@ export class ExecutionError extends Error {
 export function executionError(error: unknown): ExecutionError {
   if (error instanceof ExecutionError) return error;
   const text = error instanceof Error ? error.message : JSON.stringify(error) ?? "";
-  if (/unauthori|authentication|expired.?token|invalid.?token|not.?logged|401|403|sign.?in/i.test(text)) return new ExecutionError("auth");
+  if (/unauthori|authentication|expired.?token|invalid.?token|not.?logged|\b(?:401|403)\b|sign.?in/i.test(text)) return new ExecutionError("auth");
   if (/context[_ -]?(?:length|window)|maximum context length|input.{0,30}too long|prompt.{0,30}too long|request.{0,30}too large/i.test(text)) return new ExecutionError("context");
-  if (/rate.?limit|quota|usage.?limit|429|limit.?reached/i.test(text)) return new ExecutionError("quota");
+  if (/rate.?limit|quota|usage.?limit|\b429\b|limit.?reached/i.test(text)) return new ExecutionError("quota");
   if (/abort|cancel|interrupt/i.test(text)) return new ExecutionError("cancelled");
-  return new ExecutionError("transport");
+  if(error && typeof error==="object" && "status" in error && [500,502,503,504].includes(Number(error.status)))return new ExecutionError("transport");
+  if (/disconnect|network|timed? ?out|socket|ECONNRESET|ECONNREFUSED|EPIPE|connection (?:failed|closed|lost)|temporarily unavailable/i.test(text))return new ExecutionError("transport");
+  return new ExecutionError("provider");
 }
 
 export type Notification = { method: string; params: Record<string, unknown> };

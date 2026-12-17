@@ -81,10 +81,10 @@ it("leases expire and fence stale writers; retry retains saved checkpoints", asy
   const late = new Date(now.getTime() + LEASE_MS + 1);
   expect(await renewLease(scan.id, scan.owner!, late)).toBe(false);
   await expect(owned(scan.id, scan.owner!, async tx => tx.discoveryPosting.deleteMany(), late)).rejects.toThrow("lease lost");
+  const recovered=await claimScan(late);
+  expect(recovered).toMatchObject({id:scan.id,status:"RUNNING",checkpoint:{items:[]}});
+  expect(recovered?.owner).not.toBe(scan.owner);
   expect(await claimScan(late)).toBeNull();
-  expect(await prisma().discoveryScan.findUnique({ where: { id: scan.id } })).toMatchObject({ status: "INTERRUPTED", checkpoint: { items: [] } });
-  await retryScan(scan.id, late);
-  expect((await claimScan(late))?.owner).not.toBe(scan.owner);
 });
 it("scheduling starts off, skips backlog, and prevents a queued session scan starting after expiry", async () => {
   expect(await claimScan(now)).toBeNull();

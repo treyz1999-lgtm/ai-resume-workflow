@@ -1,3 +1,8 @@
+import {WorkflowManager} from "../../../worker/workflow-manager";
+import {clarifyPacketPlan} from "../tailoring/workflow";
+import {journalFor} from "../tailoring/journal";
+import {PACKET_GUIDANCE_DIGEST,PACKET_TAILORING_POLICY} from "../tailoring/packet-tasks";
+import type {FrozenInput,SelectionPlan} from "../tailoring/contracts";
 import {afterAll,beforeEach,expect,it,vi} from "vitest";
 import {createHash,randomUUID} from "node:crypto";
 import {readFileSync} from "node:fs";
@@ -11,6 +16,7 @@ import {importExport,parseExport} from "../data-import";
 import { schedulePreparation, setPreparationEnabled } from "./preparation";
 import { packetPromptEvidence } from "../tailoring/packet-grounding";
 
+vi.mock("@/lib/prisma",async()=>({prisma:(await import("@/test/db")).createTestClient()}));
 vi.mock("@/lib/env",()=>({env:{DOSSIER_SECRET:"s".repeat(32)}}));
 const db=createTestClient();
 beforeEach(async()=>{await resetDatabase(db);await db.profileField.create({data:{key:"name",value:"Fictional Candidate"}});
@@ -34,6 +40,46 @@ async function prepare(sourceId:string){
  const row=await savePacketRevision(sourceId,p,db);return {row,packet:p};
 }
 async function ready(){const sources=await requestPreparedSources(db),packets=await Promise.all(sources.entries.map(e=>prepare(e.sourceId)));const bundle=await publishPreparedBundle(sources.sourceSetId,packets.map(p=>p.row.id),null,db);return {sources,packets,bundle};}
+
+it("passes a focused question through one shared slot and reuses its verified answer on the next run",async()=>{
+ const {bundle}=await ready();
+ const evidence=await freezeTailoringEvidence("swe",db);
+ const source=(await resolvePacketEvidence(bundle.id,"p1",["f1"],db)).evidence[0];
+ const plan={packetPlan:{clarifications:[{entryId:"p1",question:"What was built?",factIds:["f1"]}]}} as unknown as SelectionPlan;
+ const input={runtimeRunId:"run",preparedAt:"fixture",options:{mode:"faang"},provider:"codex",model:"writer",
+   bookkeeper:{model:"books",effort:"low"},packetEvidence:evidence,
+   packetPolicy:{version:PACKET_TAILORING_POLICY,guidanceDigest:PACKET_GUIDANCE_DIGEST}} as unknown as FrozenInput;
+ const manager=new WorkflowManager(async()=>null);
+ const signal=AbortSignal.timeout(4000);
+ let active=0;
+ const turns:string[]=[];
+ async function turn<T>(name:string,work:()=>T){
+   return manager.dispatch(signal,async()=>{
+     expect(++active).toBe(1);
+     turns.push(name);
+     try{await new Promise(resolve=>setImmediate(resolve));return work();}finally{active--;}
+   });
+ }
+ let saved:unknown;
+ journalFor(input,1,null,async state=>{saved=structuredClone(state);});
+ const fetcher=vi.fn(async(url:string,init:RequestInit)=>{
+   expect(saved).toMatchObject({dependency:{entryId:"p1"}});
+   expect(JSON.parse(String(init.body))).toMatchObject({model:"books",effort:"low"});
+   return url.endsWith("/clarify")?turn("answer",()=>Response.json({outcome:"answered",answer:source.quote,
+     citations:[{sourceId:source.sourceId,quote:source.quote}]})):turn("review",()=>Response.json({supported:true,problems:[]}));
+ });
+ vi.stubEnv("DOSSIER_SECRET","fixture");
+ vi.stubGlobal("fetch",fetcher);
+ try{
+   const initial=await turn("planner",()=>plan);
+   const [result]=await Promise.all([clarifyPacketPlan(input,initial,signal,async()=>{}),turn("discovery",()=>true)]);
+   await turn("resume",()=>expect(result.packetClarifications?.[0]).toMatchObject({answer:source.quote,reused:false}));
+   expect(turns).toEqual(["planner","discovery","answer","review","resume"]);
+   const next={...input,runtimeRunId:"next",packetEvidence:await freezeTailoringEvidence("swe",db)};
+   expect((await clarifyPacketPlan(next,plan,signal,async()=>{})).packetClarifications?.[0]).toMatchObject({answer:source.quote,reused:true});
+   expect(fetcher).toHaveBeenCalledTimes(2);
+ }finally{vi.unstubAllGlobals();vi.unstubAllEnvs();}
+});
 
 it("refuses stale evidence before capture and until the new source set is published", async () => {
  const {bundle}=await ready();

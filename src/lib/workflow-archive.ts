@@ -5,6 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 import { Prisma, type PrismaClient } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
+import { quotaKey } from "./execution/recovery";
 import { scanLock } from "@/lib/discovery/store";
 import {validateEvidenceStorage} from "./evidence-packets/storage";
 import { lockPreparationQueue } from "./evidence-packets/preparation-lock";
@@ -64,7 +65,7 @@ export async function exportWorkflowArchive(db: PrismaClient = prisma): Promise<
       const rows = await tx.$queryRawUnsafe<{ row: Record<string, unknown> }[]>(`SELECT row_to_json(t) AS row FROM "${table}" t`);
       payload[table] = rows.map(entry => entry.row);
     }
-    payload.Setting = payload.Setting.filter(safeSetting);
+    payload.Setting = payload.Setting.filter(row => row.key !== quotaKey && safeSetting(row));
     return { format: "ai-resume-workflow", version: 4, createdAt: new Date().toISOString(), payload, templateSource, sha256: checksum({ payload, templateSource }) };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 120_000 });
 }
@@ -87,6 +88,25 @@ export async function restoreWorkflowArchive(value: unknown, db: PrismaClient = 
     ProjectEngineeringContext: [], ProjectEngineeringSnapshot: [], ProjectMatrixSnapshot: [],
     EvidenceEntrySource:[],EvidenceSourceSet:[],EvidencePacketRevision:[],EvidenceBundle:[],EvidenceBundleItem:[],EvidencePublication:[],...archive.payload,
   };
+  // Subscription windows belong to the destination connection, even for older archives.
+  payload.Setting = payload.Setting.filter(row => row.key !== quotaKey);
+  // json_populate_recordset supplies NULL for absent columns, bypassing SQL defaults.
+  // Upgrade pre-2.1 rows only after checking the checksum. Keep existing snapshots intact.
+  payload.DiscoveryPosting = payload.DiscoveryPosting.map(row => {
+    if (Object.hasOwn(row, "analysisState")) return row;
+    const failed = row.analysisError != null;
+    return { ...row, capturedCompany: row.company, capturedRole: row.role,
+      analysisState: failed ? "FALLBACK" : row.coverage != null ? "ANALYZED" : "PENDING",
+      autoDecision: row.complete ? { outcome: "historical" } : null,
+      ...(failed ? { coverage: null, extracted: null } : {}) };
+  });
+  const postings = new Map(payload.DiscoveryPosting.map(row => [row.id, row]));
+  payload.TailoringSelection = payload.TailoringSelection.map(row => {
+    const posting = postings.get(row.postingId);
+    if (!posting || Object.hasOwn(row, "selectedPosting")) return { disconnects: 0, ...row };
+    const { company, role, jd, url, source, extracted } = posting;
+    return { disconnects: 0, ...row, selectedPosting: { company, role, jd, url, source, extracted } };
+  });
   if (archive.templateSource.replace(/\r\n/g, "\n") !== (await installedTemplate()).replace(/\r\n/g, "\n")) {
     throw new Error("This archive uses different template masters. Restore with its compatible application version.");
   }
@@ -119,6 +139,10 @@ export async function restoreWorkflowArchive(value: unknown, db: PrismaClient = 
     await tx.googleAccount.deleteMany();
     for (const table of [...ARCHIVE_TABLES].reverse()) {
       if (table === "BackupPreparation") continue;
+      if (table === "Setting") {
+        await tx.setting.deleteMany({ where: { key: { not: quotaKey } } });
+        continue;
+      }
       await tx.$executeRawUnsafe(`DELETE FROM "${table}"${table === "Theme" ? ' WHERE "builtIn" = false' : ""}`);
     }
     // Deleting submissions updates their runs and can fire the ready counter.
