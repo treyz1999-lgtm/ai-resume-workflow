@@ -41,7 +41,7 @@ export class CodexAdapter implements ExecutionAdapter {
   constructor(private factory: (cwd: string) => RpcClient = startCodex,
     private root = process.env.EXECUTION_ROOT ?? "/work", private turnTimeoutMs = 180_000,
     private validateResult: (value: unknown) => unknown = value => diagnostic.parse(value),
-    private webSearch = false, private maxResultCharacters = 64_000) {}
+    private webSearch = false, private maxResultCharacters = 64_000, private timeoutCode:"transport"|"section-timeout"="transport") {}
   private connect(): Promise<RpcClient> {
     if (this.ready) return this.ready;
     this.ready = (async () => {
@@ -209,7 +209,7 @@ export class CodexAdapter implements ExecutionAdapter {
         } else if (event.method === "turn/completed") complete(data.turn);
       });
       const disconnect = client.onDisconnect(() => finish(new ExecutionError("transport")));
-      const timer = setTimeout(() => { interrupt(); finish(new ExecutionError("transport")); client.close(); }, this.turnTimeoutMs);
+      const timer = setTimeout(() => { interrupt(); finish(new ExecutionError(this.timeoutCode)); client.close(); }, this.turnTimeoutMs);
       signal.addEventListener("abort", cancel, { once: true });
       this.abortActive = cancel;
       if (signal.aborted) { cancel(); return; }

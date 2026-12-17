@@ -11,7 +11,7 @@ export function failureCode(error:unknown){
     const code="code" in error ? error.code : undefined;
     if(typeof code==="string"){
       if(transportCodes.has(code))return "transport";
-      if(["auth","context","model-unavailable","cancelled","invalid-result","quota","usage-unavailable"].includes(code))return code;
+      if(["section-timeout","auth","context","model-unavailable","cancelled","invalid-result","quota","usage-unavailable"].includes(code))return code;
     }
     if("kind" in error){
       if(error.kind==="auth")return "provider-auth";
@@ -32,6 +32,7 @@ export function diagnostic(code:unknown){
     case "provider-auth":return "Check credentials in AI provider settings before retrying.";
     case "auth":return "Reconnect ChatGPT in Settings → Connections, then retry.";
     case "context":return "Model context exceeded. The input was preserved. Review its size or start a new run with a larger context.";
+    case "section-timeout":return "Bookkeeper reached the section time limit. Completed sections are saved. Retry to resume.";
     case "transport":return "Connection lost after 2 automatic retries. Check the worker and retry.";
     default:return null;
   }

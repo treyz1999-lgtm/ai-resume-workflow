@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-export type FailureCode = "provider" | "model-unavailable" | "auth" | "quota" | "usage-unavailable" | "context" | "cancelled" | "transport" | "invalid-result";
+export type FailureCode = "section-timeout" | "provider" | "model-unavailable" | "auth" | "quota" | "usage-unavailable" | "context" | "cancelled" | "transport" | "invalid-result";
 const messages: Record<FailureCode, string> = {
+  "section-timeout":"Bookkeeper section timed out.",
   provider:"Codex could not complete the request. Review the workflow before retrying.",
   "model-unavailable":"The selected model or reasoning effort is unavailable. Refresh workflow models.",
   auth: "Sign in to ChatGPT again before continuing this run.",

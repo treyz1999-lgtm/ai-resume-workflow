@@ -14,7 +14,7 @@ import { lockPreparationQueue } from "./preparation-lock";
 
 const json=(v:unknown)=>v as Prisma.InputJsonValue;
 const LEASE=90_000;
-export type PreparationExecutor=(call:{id:string;stage:"build"|"validate";prompt:string;model:string;effort?:string;runKey?:string},signal:AbortSignal)=>Promise<{structured:unknown;tokens:TokenConsumption|null}>;
+export type PreparationExecutor=(call:{id:string;stage:"build"|"validate";prompt:string;model:string;effort?:string;runKey?:string},signal:AbortSignal,context:{db:PrismaClient;input:PreparationInput;feedback?:string;owner:string;jobId:string})=>Promise<{structured:unknown;tokens:TokenConsumption|null}>;
 
 /** Only rollout enables inference. Saves already leave durable dirty signals. */
 export async function setPreparationEnabled(enabled:boolean,model:string,db:PrismaClient=prisma){
@@ -98,7 +98,7 @@ export async function executePreparation(job:NonNullable<Awaited<ReturnType<type
  try{
   if(job.policy!==PREPARATION_POLICY)throw Error("Unknown preparation policy.");
   const input=await packetPreparationInput(job.entrySourceId,db);
-  let draft=job.draft?packetSchema.parse(job.draft):undefined,feedback=job.feedback??undefined;
+  let draft=job.draft?packetSchema.parse(job.draft):undefined,feedback=job.feedback && !["transport","section-timeout","auth","context"].includes(job.feedback)?job.feedback:undefined;
   let applied=job.appliedOrdinal;
   while(true){
    await owned(db,job.id,owner);
@@ -106,6 +106,13 @@ export async function executePreparation(job:NonNullable<Awaited<ReturnType<type
     throw Object.assign(Error("Waiting for preparation capacity."),{code:"usage-unavailable"});
    }
    const previous=await db.evidencePreparationCall.findMany({where:{jobId:job.id},orderBy:{ordinal:"asc"}});
+   if(!feedback && !draft && applied>0){
+    const last=previous.find(c=>c.ordinal===applied&&c.status==="COMPLETED"&&c.stage==="validate");
+    if(last){
+     const review=semanticReviewSchema.safeParse(last.result);
+     if(review.success&&!reviewPassed(review.data))feedback=JSON.stringify(review.data);
+    }
+   }
    const pending=previous.find(call=>call.status==="COMPLETED" && call.ordinal>applied);
    const spent=previous.filter(call=>call.status!=="INTERRUPTED").length;
    if(!pending && spent+(draft?1:2)>MAX_PREPARATION_CALLS)throw Error("Preparation lacks the call budget to validate a packet.");
@@ -122,10 +129,10 @@ export async function executePreparation(job:NonNullable<Awaited<ReturnType<type
     await tx.evidencePreparationJob.findFirstOrThrow({where:{id:job.id,owner,status:"RUNNING",cancelRequested:false,leaseUntil:{gt:new Date()}}});
     await tx.evidencePreparationCall.create({data:{id,jobId:job.id,ordinal:previous.length+1,stage,inputDigest,contentDigest:draft?packetContentDigest(draft):null}});
    });
-   try{output=await execute({id,stage,prompt,model:job.model,effort:job.effort??undefined,runKey:'preparation:'+job.id+':'+previous.filter(call=>call.error==="model-unavailable").length},controller.signal);}
+   try{output=await execute({id,stage,prompt,model:job.model,effort:job.effort??undefined,runKey:'preparation:'+job.id+':'+previous.filter(call=>call.error==="model-unavailable").length},controller.signal,{db,input,feedback,owner,jobId:job.id});}
    catch(error){
     const e=error as {code?:string;tokens?:TokenConsumption;tokenConsumption?:TokenConsumption};
-    await db.evidencePreparationCall.updateMany({where:{id,status:"RUNNING",job:{owner,status:"RUNNING",cancelRequested:false,leaseUntil:{gt:new Date()}}},data:{status:interrupted(error)||["transport","auth","context","model-unavailable"].includes(failureCode(error)??"")?"INTERRUPTED":"FAILED",error:e.code??"transport",tokens:json(e.tokens??e.tokenConsumption??null),finishedAt:new Date()}});
+    await db.evidencePreparationCall.updateMany({where:{id,status:"RUNNING",job:{owner,status:"RUNNING",cancelRequested:false,leaseUntil:{gt:new Date()}}},data:{status:interrupted(error)||["section-timeout","transport","auth","context","model-unavailable"].includes(failureCode(error)??"")?"INTERRUPTED":"FAILED",error:e.code??"transport",tokens:json(e.tokens??e.tokenConsumption??null),finishedAt:new Date()}});
     if(interrupted(error)||failureCode(error))throw error;
     throw Error(e.code??"Preparation transport interruption; retry explicitly.");
    }

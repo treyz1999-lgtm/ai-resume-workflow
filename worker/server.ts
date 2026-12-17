@@ -11,7 +11,7 @@ import { CodexAdapter } from "./codex";
 import { conflictPrompt, conflictRequest } from "../src/lib/execution/conflicts";
 import { decision } from "../src/lib/execution/management";
 import { postgresStore, WorkflowManager } from "./workflow-manager";
-import {packetDraftSchema, semanticReviewSchema} from "../src/lib/evidence-packets/preparation-task";
+import {sectionName, sectionSchema} from "../src/lib/evidence-packets/sections";
 import { handleTailoringAI } from "./tailoring-ai";
 import { handleProjectMatrix } from "./project-matrix";
 import { handleTailoringRender } from "./tailoring-render";
@@ -86,12 +86,12 @@ const server = createServer(async (request, response) => {
       return;
     }
     if (method === "POST" && path === "/evidence/prepare") {
-      const input = z.object({...selectionFields,id:z.uuid(),stage:z.enum(["build","validate"]),prompt:z.string().min(1),model:z.string().max(160)}).strict().parse(await body(request, 8 * 1024 * 1024));
+      const input = z.object({...selectionFields,id:z.uuid(),stage:sectionName,prompt:z.string().min(1),model:z.string().max(160)}).strict().parse(await body(request, 8 * 1024 * 1024));
       const controller = new AbortController();
       const abort = () => controller.abort();
       response.on("close", abort);
-      const schema = input.stage === "build" ? packetDraftSchema : semanticReviewSchema;
-      const executor = new CodexAdapter(undefined, undefined, 180_000, value => schema.parse(value), false, 512_000);
+      const schema = sectionSchema(input.stage);
+      const executor = new CodexAdapter(undefined, undefined, 180_000, value => schema.parse(value), false, 512_000, "section-timeout");
       try {
         const result = await executor.execute({id:input.id,effort:input.effort,runKey:input.runKey,prompt:input.prompt,model:input.model||undefined,outputSchema:z.toJSONSchema(schema)},controller.signal,()=>{});
         if (!response.destroyed) json(response,{structured:result.structured,tokens:result.tokenConsumption??null});

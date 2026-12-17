@@ -28,7 +28,7 @@ async function loadSources(tx:Tx,id:string) {
  return {row,entries};
 }
 const parents=(row:{id:string;kbSnapshotId:string},entries:SourceEntry[])=>({requestedSourceRevision:row.id,profileSnapshotId:row.kbSnapshotId,entries:entries.map(e=>({entryId:e.entryId,sourceDigest:e.sourceDigest}))});
-async function loadPacket(tx:Tx,id:string) {
+export async function loadPacket(tx:Tx,id:string) {
  const row=await tx.evidencePacketRevision.findUniqueOrThrow({where:{id}}),source=await loadEntry(tx,row.entrySourceId);
  const packet=validatePacket(row.payload,source.originals);
  if(packet.preparation.state!=="ready"||packet.id!==packetIdFor(source.row.kind,source.row.entryId)||packet.id!==row.packetId||packet.revision!==row.revision||packet.policy!==row.policy||evidenceDigest(packet.entry)!==evidenceDigest(source.descriptor)||evidenceDigest(packet)!==row.digest)throw Error("Stored packet revision changed.");
